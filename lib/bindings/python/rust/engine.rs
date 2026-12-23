@@ -40,8 +40,8 @@ use dynamo_runtime::pipeline::ManyIn;
 
 use super::context::{Context, callable_accepts_kwarg};
 use super::errors::{
-    http_like_error_to_dynamo, py_exception_to_backend_error, routed_engine_error_to_dynamo,
-    worker_unavailable_to_dynamo,
+    ValueErrorText, http_like_error_to_dynamo, py_exception_to_backend_error,
+    routed_engine_error_to_dynamo, worker_unavailable_to_dynamo,
 };
 use crate::python_payload::{
     EncodedPythonResponse, PythonPayload, PythonResponseItem, WaitClassification,
@@ -681,10 +681,13 @@ pub(crate) fn map_python_exception(error: PyErr) -> DynamoError {
             BackendError::Unknown
         };
 
-        DynamoError::builder()
+        let mut builder = DynamoError::builder()
             .error_type(ErrorType::Backend(backend_err))
-            .message(error.to_string())
-            .build()
+            .message(error.to_string());
+        if let Some(message) = ValueErrorText::public_message(py, &error) {
+            builder = builder.public_message(message);
+        }
+        builder.build()
     })
 }
 

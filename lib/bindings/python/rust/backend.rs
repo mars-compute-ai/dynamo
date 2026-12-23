@@ -41,7 +41,7 @@ use pythonize::{depythonize, pythonize};
 
 use crate::ModelInput;
 use crate::context::Context as PyContext;
-use crate::errors::{http_like_error_to_dynamo, py_exception_to_backend_error};
+use crate::errors::{ValueErrorText, http_like_error_to_dynamo, py_exception_to_backend_error};
 use crate::llm::kv::KvEventPublisher as PyKvEventPublisher;
 use crate::llm::preprocessor::{MediaDecoder, MediaFetcher};
 use crate::to_pyerr;
@@ -1737,9 +1737,12 @@ fn py_err_to_dynamo(err: PyErr) -> DynamoError {
             BackendError::Unknown
         };
 
-        DynamoError::builder()
+        let mut builder = DynamoError::builder()
             .error_type(ErrorType::Backend(backend))
-            .message(err.to_string())
-            .build()
+            .message(err.to_string());
+        if let Some(message) = ValueErrorText::public_message(py, &err) {
+            builder = builder.public_message(message);
+        }
+        builder.build()
     })
 }
