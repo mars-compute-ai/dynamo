@@ -339,3 +339,62 @@ def test_thinking_on_answer_keeps_reasoning(tokenizer):
     )
     list_deltas = [chunk["choices"][0]["delta"] for chunk in list_chunks if chunk["choices"]]
     assert "plan" in "".join(delta.get("reasoning_content") or "" for delta in list_deltas)
+
+
+def weather_tool(name: str = "get_weather") -> dict:
+    """A chat function tool named name."""
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("map_fields", "message"),
+    [
+        ({"tools": [weather_tool("1bad")]}, "tools\\[0\\].function.name"),
+        ({"tools": [weather_tool("a" * 129)]}, "at most 128"),
+        ({"tools": [weather_tool(), weather_tool()]}, "Duplicate tool name"),
+        (
+            {
+                "tools": [weather_tool()],
+                "messages": [
+                    {"role": "system", "content": "", "tools": [weather_tool()]},
+                    {"role": "user", "content": "hi"},
+                ],
+            },
+            "Duplicate tool name",
+        ),
+        (
+            {"messages": [{"role": "user", "content": "hi", "tools": [weather_tool()]}]},
+            "only be declared in a system message",
+        ),
+        (
+            {
+                "messages": [
+                    {"role": "system", "content": "be brief", "tools": [weather_tool()]},
+                    {"role": "user", "content": "hi"},
+                ]
+            },
+            "must have empty content",
+        ),
+    ],
+)
+def test_tool_declarations_outside_the_vendor_rule_are_refused(map_fields, message):
+    with pytest.raises(InvalidArgument, match=message):
+        KimiK3Request().adapt(chat(**map_fields))
+
+
+def test_tools_within_the_vendor_rule_pass():
+    KimiK3Request().adapt(
+        chat(
+            tools=[weather_tool("get-weather_2")],
+            messages=[
+                {"role": "system", "content": None, "tools": [weather_tool("search")]},
+                {"role": "user", "content": "hi"},
+            ],
+        )
+    )

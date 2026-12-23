@@ -1,3 +1,4 @@
+import re
 from typing import Any
 from dynamo.llm.exceptions import InvalidArgument
 
@@ -37,6 +38,11 @@ class KimiK3Request:
     THINKING_OFF_TEMPERATURE_MIN = 0
     THINKING_OFF_TEMPERATURE_MAX = 1
     TOP_P_DEFAULT = 0.95
+    TOOL_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,127}$")
+    TOOL_NAME_RULE = (
+        "must start with a letter and contain only letters, digits, '_' or '-' "
+        "(at most 128 characters)"
+    )
     MAX_TOKENS_DEFAULT = 131072
     LIST_CAP_KEYS = ("max_completion_tokens", "max_tokens")
     THINKING_OFF_TEMPERATURE_DEFAULT = 0.6
@@ -56,6 +62,7 @@ class KimiK3Request:
             InvalidArgument: the vendor API refuses the request
         """
         self.alias_effort(request)
+        self.check_tools(request)
         if protocol == self.PROTOCOL_CHAT:
             self.check_chat_sampling(request)
         self.fill_sampling_defaults(request)
@@ -103,6 +110,57 @@ class KimiK3Request:
             ):
                 return True
         return False
+
+    @classmethod
+    def check_tools(cls, request: dict[str, Any]) -> None:
+        """Refuse tool declarations the vendor API refuses (MC-11, MC-13, MC-14).
+
+        Tool names have the vendor's form and are unique across `tools` and every system
+        message's tools. Only a system message with empty content may declare tools.
+
+        Args:
+            request: the chat request
+
+        Raises:
+            InvalidArgument: a tool name or a tool-declaring message breaks the rule
+        """
+        list_names = cls._tool_names(request.get("tools"), "tools")
+        for message_index, message in enumerate(request.get("messages") or []):
+            if not isinstance(message, dict) or not message.get("tools"):
+                continue
+            if message.get("role") != "system":
+                raise InvalidArgument(
+                    f"messages[{message_index}]: tools may only be declared in a system message "
+                    f"(got role {message.get('role')!r})."
+                )
+            if message.get("content") not in (None, "", []):
+                raise InvalidArgument(
+                    f"messages[{message_index}]: a system message that declares tools must "
+                    "have empty content."
+                )
+            list_names += cls._tool_names(message["tools"], f"messages[{message_index}].tools")
+        list_duplicates = sorted({name for name in list_names if list_names.count(name) > 1})
+        if list_duplicates:
+            raise InvalidArgument(
+                f"Duplicate tool name(s): {', '.join(list_duplicates)}. Tool names must be unique "
+                "across 'tools' and every system message's tools."
+            )
+
+    @classmethod
+    def _tool_names(cls, list_tools: Any, where: str) -> list[str]:  # noqa: ANN401
+        """The function names of a tools array, each checked against the vendor's form."""
+        list_names: list[str] = []
+        for tool_index, tool in enumerate(list_tools if isinstance(list_tools, list) else []):
+            function = tool.get("function") if isinstance(tool, dict) else None
+            if not isinstance(function, dict) or "name" not in function:
+                continue
+            name = function["name"]
+            if not (isinstance(name, str) and cls.TOOL_NAME_PATTERN.match(name)):
+                raise InvalidArgument(
+                    f"'{where}[{tool_index}].function.name' {cls.TOOL_NAME_RULE}, got {name!r}."
+                )
+            list_names.append(name)
+        return list_names
 
     @staticmethod
     def drop_reasoning(choice: dict[str, Any] | None) -> None:
