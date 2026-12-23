@@ -317,3 +317,25 @@ def test_thinking_on_usage_leaves_out_the_stub_only(tokenizer):
     list_ids = prompt_ids(tokenizer, chat())
     assert KimiK3Usage.unbilled_tokens(list_ids) == 3
     assert KimiK3Usage.unbilled_tokens([1, 2, 3]) == 0
+
+
+def test_thinking_off_answer_carries_no_reasoning(tokenizer):
+    list_chunks, _ = serve(
+        tokenizer,
+        chat(chat_template_args=dict(THINKING_OFF_ARGS)),
+        "<|open|>think<|sep|>hidden plan<|close|>think<|sep|><|open|>response<|sep|>Hi"
+        "<|close|>response<|sep|><|close|>message<|sep|>",
+    )
+    list_deltas = [chunk["choices"][0]["delta"] for chunk in list_chunks if chunk["choices"]]
+    assert not any(delta.get("reasoning_content") for delta in list_deltas)
+    assert "Hi" in "".join(delta.get("content") or "" for delta in list_deltas)
+
+
+def test_thinking_on_answer_keeps_reasoning(tokenizer):
+    list_chunks, _ = serve(
+        tokenizer,
+        chat(),
+        "plan<|close|>think<|sep|><|open|>response<|sep|>Hi<|close|>response<|sep|>",
+    )
+    list_deltas = [chunk["choices"][0]["delta"] for chunk in list_chunks if chunk["choices"]]
+    assert "plan" in "".join(delta.get("reasoning_content") or "" for delta in list_deltas)

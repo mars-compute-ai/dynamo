@@ -104,6 +104,20 @@ class KimiK3Request:
                 return True
         return False
 
+    @staticmethod
+    def drop_reasoning(choice: dict[str, Any] | None) -> None:
+        """Drop the reasoning of a thinking-off answer's chat choice, in place.
+
+        The model may still reason with thinking off; the vendor returns none of it.
+
+        Args:
+            choice: a streamed chat choice, or None
+        """
+        delta = (choice or {}).get("delta")
+        if isinstance(delta, dict):
+            delta.pop("reasoning_content", None)
+            delta.pop("reasoning", None)
+
     @classmethod
     def check_chat_sampling(cls, request: dict[str, Any]) -> None:
         """Refuse Chat sampling the vendor fixes (A3, MC-08).

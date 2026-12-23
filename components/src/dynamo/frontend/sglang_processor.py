@@ -1054,7 +1054,9 @@ class SglangProcessor:
             _validate_requested_token_budget(
                 len(tokens), stop_conditions.get("max_tokens"), self.token_budget
             )
-        kimi_k3_usage = KimiK3Usage(tokens if self.is_kimi_k3(request) else [])
+        is_kimi_k3 = self.is_kimi_k3(request)
+        kimi_k3_usage = KimiK3Usage(tokens if is_kimi_k3 else [])
+        do_drop_reasoning = is_kimi_k3 and KimiK3Request.is_thinking_off(request)
         token_count = 0
         post_proc_total_ms = 0.0
         created_ts = int(time.time())
@@ -1125,6 +1127,8 @@ class SglangProcessor:
                     t_pp0 = time.monotonic()
 
                 choice = post.process_output(mapped_response)
+                if do_drop_reasoning:
+                    KimiK3Request.drop_reasoning(choice)
                 if include_completion_ids:
                     completion_ids.extend(pending_token_ids)
                     if post.locally_finished:
