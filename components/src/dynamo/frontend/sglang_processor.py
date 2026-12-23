@@ -52,7 +52,13 @@ from .sglang_prepost import (
     preprocess_chat_request,
     resolve_skip_special_tokens,
 )
-from .sglang_prompt_renderer import PromptRenderer, build_prompt_renderer
+from .sglang_kimi_k3 import KimiK3Request
+from .sglang_prompt_renderer import (
+    KimiK3PromptRenderer,
+    PromptRenderer,
+    build_prompt_renderer,
+    resolve_prompt_renderer,
+)
 from .structural_tag_policy import runtime_structural_tag_options
 from .thinking import runtime_default_thinking_mode
 from .usage import response_usage, update_usage_metadata
@@ -765,6 +771,7 @@ class SglangProcessor:
         self.structural_tag_schema = structural_tag_schema
         self.prompt_renderer = prompt_renderer
         self.token_budget = token_budget
+        self.kimi_k3_request = KimiK3Request()
         self.preprocess_pool = preprocess_pool
         if preprocess_pool is not None:
             self._worker_semaphore: asyncio.Semaphore | None = asyncio.Semaphore(
@@ -777,6 +784,8 @@ class SglangProcessor:
         self, request: dict[str, Any], context: Any | None = None
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Main entry point: preprocess, route, post-process a chat request."""
+        if self.is_kimi_k3(request):
+            self.kimi_k3_request.adapt(request)
         if request.get("responses_native_tools") and not (
             self.exclude_tools_when_tool_choice_none
             and request.get("tool_choice") == "none"
@@ -816,6 +825,25 @@ class SglangProcessor:
                     elapsed_ms,
                     active,
                 )
+
+    def is_kimi_k3(self, request: dict[str, Any]) -> bool:
+        """Whether a request's prompt is rendered by the Kimi K3 encoder.
+
+        Args:
+            request: the chat request
+
+        Returns:
+            True when the K3 vendor API applies to it
+        """
+        if self.prompt_renderer is None:
+            return False
+        return isinstance(
+            resolve_prompt_renderer(
+                self.prompt_renderer,
+                request,
+            ),
+            KimiK3PromptRenderer,
+        )
 
     def _build_postprocessor(
         self,
