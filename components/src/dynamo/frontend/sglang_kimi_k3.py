@@ -397,15 +397,16 @@ class KimiK3Request:
         """
         if request.get("reasoning_effort") in cls.MAP_EFFORT_ALIAS:
             request["reasoning_effort"] = cls.MAP_EFFORT_ALIAS[request["reasoning_effort"]]
-        template_kwargs = cls.template_kwargs(request)
-        for key in cls.LIST_EFFORT_KEYS:
-            if template_kwargs.get(key) in cls.MAP_EFFORT_ALIAS:
-                template_kwargs[key] = cls.MAP_EFFORT_ALIAS[template_kwargs[key]]
-        if template_kwargs.get("thinking_effort") == cls.EFFORT_NONE:
-            template_kwargs.pop("thinking_effort")
-            template_kwargs["thinking"] = False
-            template_kwargs["enable_thinking"] = False
-            template_kwargs["thinking_mode"] = "disabled"
+        for kwargs_key in cls.LIST_TEMPLATE_KWARGS_KEYS:
+            template_kwargs = request.get(kwargs_key)
+            if not isinstance(template_kwargs, dict):
+                continue
+            for key in cls.LIST_EFFORT_KEYS:
+                if template_kwargs.get(key) in cls.MAP_EFFORT_ALIAS:
+                    template_kwargs[key] = cls.MAP_EFFORT_ALIAS[template_kwargs[key]]
+            if template_kwargs.get("thinking_effort") == cls.EFFORT_NONE:
+                template_kwargs.pop("thinking_effort")
+                template_kwargs.update(cls.MAP_THINKING_OFF_KWARGS)
 
 
 class KimiK3Usage:

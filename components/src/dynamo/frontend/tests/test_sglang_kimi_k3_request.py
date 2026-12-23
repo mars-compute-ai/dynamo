@@ -659,3 +659,10 @@ def test_internal_content_only_when_asked(tokenizer):
         "internal_content" in choice for chunk in list_chunks for choice in chunk["choices"]
     )
     assert routed_engine.requests[0]["output_options"]["logprobs"] is None
+
+
+def test_adapting_leaves_template_arguments_alone_when_none_are_needed():
+    request = chat(reasoning_effort="medium")
+    KimiK3Request().adapt(request)
+    assert "chat_template_kwargs" not in request
+    assert "chat_template_args" not in request
