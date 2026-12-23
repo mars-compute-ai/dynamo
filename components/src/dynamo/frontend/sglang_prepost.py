@@ -29,7 +29,7 @@ from dynamo.common.utils.guided_json import admits_only_empty_object
 from dynamo.llm.exceptions import InvalidArgument
 
 from .responses_history import responses_history_recipients, responses_tools_request
-from .sglang_kimi_k3 import KimiK3Request
+from .sglang_kimi_k3 import KimiK3AnswerGate, KimiK3Request
 from .sglang_prompt_renderer import (
     KimiK3PromptRenderer,
     PromptRenderer,
@@ -1123,8 +1123,10 @@ class SglangStreamingPostProcessor:
         skip_special_tokens: bool | None = None,
         guided_json_is_content: bool = False,
         separate_reasoning: bool = True,
+        answer_gate: KimiK3AnswerGate | None = None,
     ) -> None:
         self.tokenizer = tokenizer
+        self._answer_gate = answer_gate
         self.tool_call_parser = tool_call_parser
         self.reasoning_parser = reasoning_parser
         self._separate_reasoning = separate_reasoning
@@ -1757,6 +1759,63 @@ class SglangStreamingPostProcessor:
         return reasoning_text or None, normal_text or ""
 
     def process_output(self, engine_response: dict[str, Any]) -> dict[str, Any] | None:
+        """Process a single engine response chunk into an OpenAI SSE choice dict.
+
+        With an answer gate, stop strings are not matched before the answer starts.
+
+        Args:
+            engine_response: Dict with ``token_ids`` and optional ``finish_reason``.
+
+        Returns:
+            OpenAI choice dict or ``None`` if nothing to emit yet.
+        """
+        if self._answer_gate is None or self._answer_gate.is_open:
+            return self._process_output(engine_response)
+        list_token_ids = list(engine_response.get("token_ids") or [])
+        split = self._answer_gate.find_open(list_token_ids)
+        list_parts = [engine_response]
+        if split is not None and split < len(list_token_ids):
+            list_parts = self.split_engine_response(engine_response, split)
+        stop_strings = self._stop_strings
+        self._stop_strings = set()
+        try:
+            choice = self._process_output(list_parts[0])
+        finally:
+            self._stop_strings = stop_strings
+        if len(list_parts) > 1 and not self._locally_finished:
+            choice = self._merge_choices(choice, self._process_output(list_parts[1]))
+        return choice
+
+    @staticmethod
+    def split_engine_response(
+        engine_response: dict[str, Any],
+        split: int,
+    ) -> list[dict[str, Any]]:
+        """An engine response cut in two at a token index; the second keeps its finish.
+
+        Args:
+            engine_response: the engine response
+            split: the index of the first token of the second part
+
+        Returns:
+            the two parts
+        """
+        list_token_ids = list(engine_response.get("token_ids") or [])
+        first = dict(
+            engine_response,
+            token_ids=list_token_ids[:split],
+            finish_reason=None,
+            stop_reason=None,
+            stop_terminated=False,
+        )
+        rest = dict(engine_response, token_ids=list_token_ids[split:])
+        for key in ("log_probs", "top_logprobs"):
+            if isinstance(engine_response.get(key), list):
+                first[key] = engine_response[key][:split]
+                rest[key] = engine_response[key][split:]
+        return [first, rest]
+
+    def _process_output(self, engine_response: dict[str, Any]) -> dict[str, Any] | None:
         """Process a single engine response chunk into an OpenAI SSE choice dict.
 
         Args:

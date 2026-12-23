@@ -52,7 +52,7 @@ from .sglang_prepost import (
     preprocess_chat_request,
     resolve_skip_special_tokens,
 )
-from .sglang_kimi_k3 import KimiK3Request, KimiK3Usage
+from .sglang_kimi_k3 import KimiK3AnswerGate, KimiK3Request, KimiK3Usage
 from .sglang_prompt_renderer import (
     KimiK3PromptRenderer,
     PromptRenderer,
@@ -882,6 +882,9 @@ class SglangProcessor:
             stop_strings=_request_stop_strings(request),
             skip_special_tokens=request.get("skip_special_tokens"),
             stop_token_ids=set(_request_stop_token_ids(request)),
+            answer_gate=(
+                KimiK3AnswerGate(prompt_token_ids) if self.is_kimi_k3(request) else None
+            ),
         )
 
     async def _generator_inner(
@@ -1055,6 +1058,9 @@ class SglangProcessor:
                 len(tokens), stop_conditions.get("max_tokens"), self.token_budget
             )
         is_kimi_k3 = self.is_kimi_k3(request)
+        if is_kimi_k3:
+            # Stop strings match the answer only; the engine would match thinking too.
+            dynamo_preproc["stop_conditions"]["stop"] = []
         kimi_k3_usage = KimiK3Usage(tokens) if is_kimi_k3 else None
         do_drop_reasoning = is_kimi_k3 and KimiK3Request.is_thinking_off(request)
         token_count = 0

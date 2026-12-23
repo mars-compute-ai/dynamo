@@ -553,3 +553,41 @@ def test_usage_headers_are_set_before_the_first_chunk(tokenizer):
         "x-msh-usage-prompt-tokens": str(num_prompt - 3),
         "x-msh-usage-cached-tokens": "0",
     }
+
+
+def test_stop_strings_match_the_answer_only(tokenizer):
+    list_chunks, routed_engine = serve(
+        tokenizer,
+        chat(stop=["STOP"]),
+        "I might say STOP here.<|close|>think<|sep|><|open|>response<|sep|>Go on. STOP now"
+        "<|close|>response<|sep|>",
+    )
+    list_deltas = [chunk["choices"][0]["delta"] for chunk in list_chunks if chunk["choices"]]
+    assert "".join(d.get("reasoning_content") or "" for d in list_deltas) == "I might say STOP here."
+    assert "".join(d.get("content") or "" for d in list_deltas) == "Go on. "
+    assert routed_engine.requests[0]["stop_conditions"]["stop"] == []
+
+
+@pytest.mark.parametrize("batch_tokens", [1, 7, 64])
+def test_stop_strings_match_the_answer_only_in_any_batch(tokenizer, batch_tokens):
+    list_chunks, _ = serve(
+        tokenizer,
+        chat(stop=["STOP"]),
+        "I might say STOP here.<|close|>think<|sep|><|open|>response<|sep|>Go on. STOP now"
+        "<|close|>response<|sep|>",
+        batch_tokens=batch_tokens,
+    )
+    list_deltas = [chunk["choices"][0]["delta"] for chunk in list_chunks if chunk["choices"]]
+    assert "".join(d.get("reasoning_content") or "" for d in list_deltas) == "I might say STOP here."
+    assert "".join(d.get("content") or "" for d in list_deltas) == "Go on. "
+    assert list_chunks[-1]["choices"][0]["finish_reason"] == "stop"
+
+
+def test_stop_strings_match_from_the_start_with_thinking_off(tokenizer):
+    list_chunks, _ = serve(
+        tokenizer,
+        chat(stop=["STOP"], chat_template_args=dict(THINKING_OFF_ARGS)),
+        "Go STOP now<|close|>response<|sep|>",
+    )
+    list_deltas = [chunk["choices"][0]["delta"] for chunk in list_chunks if chunk["choices"]]
+    assert "".join(d.get("content") or "" for d in list_deltas) == "Go "

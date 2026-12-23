@@ -498,3 +498,41 @@ class KimiK3Usage:
         return all(
             context.set_response_header(name, str(value)) for name, value in map_headers.items()
         )
+
+
+class KimiK3AnswerGate:
+    """Where a Kimi-K3 answer starts in the generated tokens, for stop strings (M2).
+
+    The vendor matches stop strings against the answer only, never against thinking. The gate
+    opens after the token sequence that closes the think channel; with no think channel open in
+    the prompt it is open from the start.
+
+    Attributes:
+        is_open: whether the answer has started
+    """
+
+    LIST_THINK_END = (163588, 39964, 163589)
+
+    def __init__(self, list_prompt_ids: list[int]) -> None:
+        num_stub = len(KimiK3Usage.LIST_THINK_STUB)
+        self.is_open = tuple(list_prompt_ids[-num_stub:]) != KimiK3Usage.LIST_THINK_STUB
+        self._list_tail: list[int] = []
+
+    def find_open(self, list_token_ids: list[int]) -> int | None:
+        """Find where the answer starts in the next generated tokens, and open the gate there.
+
+        Args:
+            list_token_ids: the tokens generated next
+
+        Returns:
+            the index in list_token_ids just past the think channel's end, or None when the
+            think channel does not end in them
+        """
+        num_end = len(self.LIST_THINK_END)
+        list_ids = self._list_tail + list_token_ids
+        for start in range(len(list_ids) - num_end + 1):
+            if tuple(list_ids[start : start + num_end]) == self.LIST_THINK_END:
+                self.is_open = True
+                return start + num_end - len(self._list_tail)
+        self._list_tail = list_ids[-(num_end - 1) :]
+        return None
