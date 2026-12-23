@@ -814,3 +814,21 @@ def test_required_with_only_system_message_tools_uses_the_tool_envelope(tokenize
     assert dynamic.guided_decoding is not None
     assert set(dynamic.guided_decoding) == set(declared.guided_decoding)
     assert "get_weather" in str(dynamic.guided_decoding)
+
+
+def test_stream_parsers_know_system_message_tools(tokenizer):
+    processor = SglangProcessor.__new__(SglangProcessor)
+    processor.prompt_renderer = build_prompt_renderer(
+        tokenizer,
+        tool_call_parser_name=PARSER_NAME,
+        reasoning_parser_name=PARSER_NAME,
+    )
+    request = chat(
+        messages=[
+            {"role": "system", "content": "", "tools": [_tool("get_weather")]},
+            {"role": "user", "content": "weather in Paris?"},
+        ],
+        tools=[_tool("get_stock_price")],
+    )
+    list_names = [tool.function.name for tool in processor._callable_tools(request)]
+    assert list_names == ["get_stock_price", "get_weather"]

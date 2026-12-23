@@ -47,6 +47,7 @@ from .sglang_prepost import (
     _get_history_tool_calls_count,
     _guided_output_requires_reasoning,
     convert_tools,
+    _with_system_message_tools,
     create_parsers,
     detect_force_reasoning_from_template,
     preprocess_chat_request,
@@ -836,6 +837,22 @@ class SglangProcessor:
                     active,
                 )
 
+    def _callable_tools(self, request: dict[str, Any]) -> list[Any] | None:
+        """The tools the model may call: K3 adds those declared on system messages.
+
+        Args:
+            request: the chat request
+
+        Returns:
+            the converted tools, or None without any
+        """
+        if request.get("chat_template_tools"):
+            return convert_tools(request["chat_template_tools"])
+        sglang_tools = convert_tools(request.get("tools"))
+        if not self.is_kimi_k3(request):
+            return sglang_tools
+        return _with_system_message_tools(sglang_tools, request.get("messages") or [])
+
     def is_kimi_k3(self, request: dict[str, Any]) -> bool:
         """Whether a request's prompt is rendered by the Kimi K3 encoder.
 
@@ -875,9 +892,7 @@ class SglangProcessor:
             history_tool_calls_count=_get_history_tool_calls_count(
                 request.get("messages", [])
             ),
-            sglang_tools=convert_tools(
-                request.get("chat_template_tools") or request.get("tools")
-            ),
+            sglang_tools=self._callable_tools(request),
             tool_call_parser_name=self.tool_call_parser_name,
             named_zero_arg_tool=named_zero_arg_tool,
             guided_json_is_content=_guided_json_is_content(dynamo_preproc),
@@ -1007,6 +1022,7 @@ class SglangProcessor:
         tool_call_parser, reasoning_parser = create_parsers(
             request,
             tool_call_parser_name=self.tool_call_parser_name,
+            sglang_tools=self._callable_tools(request),
             reasoning_parser_name=preproc_result.effective_reasoning_parser_name,
             force_reasoning=preproc_result.force_reasoning,
             guided_decoding=preproc_result.dynamo_preproc["sampling_options"][

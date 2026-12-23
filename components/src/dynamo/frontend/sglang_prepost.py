@@ -219,7 +219,9 @@ def _effective_reasoning_parser_name(
     tool_choice = request.get("tool_choice", "auto")
     needs_tool_boundary = (
         force_reasoning
-        and bool(request.get("tools"))
+        and bool(
+            request.get("tools") or _system_message_tools(request.get("messages") or [])
+        )
         and (tool_choice == "required" or _is_named_tool_choice(tool_choice))
     )
     return (
