@@ -668,3 +668,26 @@ def test_adapting_leaves_template_arguments_alone_when_none_are_needed():
     KimiK3Request().adapt(request)
     assert "chat_template_kwargs" not in request
     assert "chat_template_args" not in request
+
+
+def test_usage_counts_the_thinking_tokens(tokenizer):
+    thinking = "17 times 23 is 391.<|close|>think<|sep|>"
+    list_chunks, _ = serve(
+        tokenizer,
+        chat(),
+        thinking + "<|open|>response<|sep|>391<|close|>response<|sep|>",
+        map_usage={"prompt_tokens": 40},
+        batch_tokens=4,
+    )
+    details = list_chunks[-1]["usage"]["completion_tokens_details"]
+    assert details == {"reasoning_tokens": len(encode_with_markers(tokenizer, thinking))}
+
+
+def test_usage_counts_no_thinking_tokens_with_thinking_off(tokenizer):
+    list_chunks, _ = serve(
+        tokenizer,
+        chat(chat_template_args=dict(THINKING_OFF_ARGS)),
+        "Hello there<|close|>response<|sep|>",
+        map_usage={"prompt_tokens": 40},
+    )
+    assert list_chunks[-1]["usage"]["completion_tokens_details"] == {"reasoning_tokens": 0}

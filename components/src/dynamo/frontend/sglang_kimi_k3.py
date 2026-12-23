@@ -442,6 +442,19 @@ class KimiK3Usage:
     def __init__(self, list_prompt_ids: list[int]) -> None:
         self.num_prompt = len(list_prompt_ids)
         self.num_unbilled = self.unbilled_tokens(list_prompt_ids)
+        self.num_reasoning = 0
+        self._think_gate = KimiK3AnswerGate(list_prompt_ids)
+
+    def add_generated(self, list_token_ids: list[int]) -> None:
+        """Count the generated tokens that are thinking: those up to the think channel's close.
+
+        Args:
+            list_token_ids: the tokens generated next
+        """
+        if self._think_gate.is_open:
+            return
+        split = self._think_gate.find_open(list_token_ids)
+        self.num_reasoning += len(list_token_ids) if split is None else split
 
     @classmethod
     def unbilled_tokens(cls, list_prompt_ids: list[int]) -> int:
@@ -464,7 +477,8 @@ class KimiK3Usage:
     def bill(self, usage: dict[str, Any]) -> dict[str, Any]:
         """A Chat usage object with the prompt as the vendor bills it.
 
-        Cached and cache-written prompt tokens are always stated, 0 when none (2.01).
+        Cached and cache-written prompt tokens are always stated, 0 when none (2.01), and so are
+        the reasoning tokens counted by add_generated (stream spec P0.1).
 
         Args:
             usage: the usage the engine's counts give; it is not changed
@@ -485,6 +499,13 @@ class KimiK3Usage:
         if isinstance(billed.get("prompt_tokens"), int):
             details["cached_tokens"] = min(details["cached_tokens"], billed["prompt_tokens"])
         billed["prompt_tokens_details"] = details
+        completion_details = usage.get("completion_tokens_details")
+        completion_details = (
+            dict(completion_details) if isinstance(completion_details, dict) else {}
+        )
+        if not isinstance(completion_details.get("reasoning_tokens"), int):
+            completion_details["reasoning_tokens"] = self.num_reasoning
+        billed["completion_tokens_details"] = completion_details
         return billed
 
     def set_headers(
@@ -616,3 +637,4 @@ class KimiK3InternalContent:
         self._list_ids = []
         self._list_logprobs = []
         return list_parts
+

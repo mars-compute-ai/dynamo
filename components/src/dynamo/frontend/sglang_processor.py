@@ -1321,6 +1321,8 @@ class SglangProcessor:
                     break
 
                 new_ids = engine_response["token_ids"]
+                if kimi_k3_usage is not None:
+                    kimi_k3_usage.add_generated(new_ids)
                 if internal_content is not None:
                     internal_content.add(new_ids, engine_response.get("log_probs"))
                 log_probs = (
