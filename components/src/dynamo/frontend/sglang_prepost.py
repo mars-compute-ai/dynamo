@@ -943,7 +943,10 @@ def preprocess_chat_request(
     template_tools = _filter_template_tools(
         request,
         sglang_tools=convert_tools(catalog) if catalog else request_sglang_tools,
-        exclude_tools_when_tool_choice_none=exclude_tools_when_tool_choice_none,
+        # K3's encoder renders tool_choice=none itself, beside the declared tools.
+        exclude_tools_when_tool_choice_none=(
+            exclude_tools_when_tool_choice_none and not kimi_k3_bridge
+        ),
         filter_named_choice=not kimi_k3_bridge,
     )
     if kimi_k3_bridge and template_tools:

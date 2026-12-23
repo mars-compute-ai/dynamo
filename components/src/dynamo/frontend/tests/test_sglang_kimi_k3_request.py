@@ -774,6 +774,12 @@ def test_tool_declarations_carry_only_what_was_sent(tokenizer):
     assert prompt.count('"strict"') == 1
 
 
+def test_tool_choice_none_keeps_tools_and_its_instruction(tokenizer):
+    prompt = _prompt_text(tokenizer, chat(tools=[_tool("get_weather")], tool_choice="none"))
+    assert "get_weather" in prompt
+    assert "tool_choice=none" in prompt
+    assert "tool_choice=none" in _prompt_text(tokenizer, chat(tool_choice="none"))
+
 
 def test_required_with_only_system_message_tools_uses_the_tool_envelope(tokenizer):
     request = chat(

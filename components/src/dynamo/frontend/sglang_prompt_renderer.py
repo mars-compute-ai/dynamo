@@ -159,11 +159,9 @@ def _kimi_k3_tool_choice_kwargs(
     string forms. ``auto`` and an omitted choice need no instruction; an
     explicit ``null`` is equivalent to omission here.
     """
-    if not has_tools:
-        return {}
-
     tool_choice = request.get("tool_choice")
-    if tool_choice in ("required", "none"):
+    # An explicit none renders its instruction even without tools, as the vendor API does.
+    if tool_choice == "none" or (has_tools and tool_choice == "required"):
         return {"tool_choice": tool_choice}
     return {}
 
