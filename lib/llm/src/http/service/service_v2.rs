@@ -26,6 +26,7 @@ use super::frontend_extension::{
     FrontendExtensionContext, FrontendRouteExtension, FrontendRouteSet,
 };
 use super::gateway_auth::GatewayAuth;
+use super::keep_alive::{KeepAlive, KeepAliveApi};
 use super::metrics;
 use super::metrics::{
     register_frontend_metrics_start_time_metric, register_lora_allocation_metrics,
@@ -1946,6 +1947,37 @@ impl HttpServiceConfigBuilder {
             )),
             None => router,
         };
+
+        // Outside the deployment headers and error envelope, so the early headers are not held
+        // back for usage headers and a late answer is already in its protocol's shape.
+        let list_keep_alive_paths = [
+            (
+                HTTP_SVC_CHAT_PATH_ENV,
+                "/v1/chat/completions",
+                KeepAliveApi::Chat,
+            ),
+            (
+                HTTP_SVC_RESPONSES_PATH_ENV,
+                "/v1/responses",
+                KeepAliveApi::Responses,
+            ),
+        ]
+        .into_iter()
+        .map(|(env, default, api)| (var(env).unwrap_or_else(|_| default.to_string()), api))
+        .chain(
+            api_surface
+                .anthropic_path()
+                .map(|path| (path.to_owned(), KeepAliveApi::Messages)),
+        )
+        .collect();
+        let router =
+            match KeepAlive::from_env(list_keep_alive_paths, super::openai::get_body_limit()) {
+                Some(keep) => router.layer(axum::middleware::from_fn_with_state(
+                    Arc::new(keep),
+                    KeepAlive::middleware,
+                )),
+                None => router,
+            };
 
         let list_probe_paths = [
             (HTTP_SVC_HEALTH_PATH_ENV, "/health"),

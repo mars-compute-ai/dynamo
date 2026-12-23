@@ -41,6 +41,7 @@ mod provider_headers;
 mod request_admission;
 
 pub mod health;
+mod keep_alive;
 pub mod metrics;
 pub mod openapi_docs;
 pub mod realtime;
