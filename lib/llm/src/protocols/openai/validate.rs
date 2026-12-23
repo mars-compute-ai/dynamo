@@ -87,6 +87,9 @@ pub const PASSTHROUGH_EXTRA_FIELDS: &[&str] = &[
     "bad_words_token_ids",
     "logprob_token_ids",
     "vllm_xargs",
+    // Kimi-K3 vendor API cache hint (`{"mode": "implicit", "ttl": "5m"}`); prefix
+    // caching is implicit here, so it is accepted and left unused.
+    "prompt_cache_options",
 ];
 
 /// `vllm_xargs` keys vLLM itself fills from dedicated request fields. Dynamo only
@@ -1249,6 +1252,7 @@ mod tests {
             "bad_words_token_ids": [[2]],
             "logprob_token_ids": [3],
             "vllm_xargs": {"flag": true},
+            "prompt_cache_options": {"mode": "implicit", "ttl": "5m"},
         }))
         .unwrap();
         validate_no_unsupported_fields_with_ignore(&fields.fields, false).unwrap();
@@ -1332,6 +1336,15 @@ mod tests {
             let err = validate_no_unsupported_fields_with_ignore(&fields, false).unwrap_err();
             assert!(err.to_string().contains(message), "{err}");
         }
+    }
+
+    #[test]
+    fn validate_no_unsupported_fields_accepts_prompt_cache_options() {
+        let fields = HashMap::from([(
+            "prompt_cache_options".to_string(),
+            json!({"mode": "implicit", "ttl": "5m"}),
+        )]);
+        validate_no_unsupported_fields_with_ignore(&fields, false).unwrap();
     }
 
     #[test]
