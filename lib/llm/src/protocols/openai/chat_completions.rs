@@ -201,6 +201,18 @@ impl NvCreateChatCompletionRequest {
                     // `null` means the client set nothing.
                     .filter(|effort| !effort.is_null())
                     .cloned()
+            })
+            // Anthropic-style `thinking: {"type": ..., "effort": ...}` on Chat:
+            // a string effort counts unless thinking is disabled.
+            .or_else(|| {
+                let thinking = self.thinking.as_ref()?.as_object()?;
+                if thinking.get("type").and_then(|v| v.as_str()) == Some("disabled") {
+                    return None;
+                }
+                thinking
+                    .get("effort")
+                    .filter(|effort| effort.is_string())
+                    .cloned()
             });
 
         let has_template_control = self
@@ -2072,6 +2084,38 @@ mod tests {
         assert_eq!(args.get("enable_thinking"), Some(&json!(true)));
         assert_eq!(args.get("thinking_mode"), Some(&json!("enabled")));
         assert_eq!(args.get("reasoning_effort"), Some(&json!("max")));
+    }
+
+    #[test]
+    fn test_thinking_effort_becomes_reasoning_effort() {
+        let normalize = |thinking: serde_json::Value, extra: serde_json::Value| {
+            let mut value = json!({
+                "model": "kimi-k3.1-pro",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "thinking": thinking,
+            });
+            if let (Some(map), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+                map.extend(extra.clone());
+            }
+            let mut request: NvCreateChatCompletionRequest =
+                serde_json::from_value(value).expect("Failed to deserialize request");
+            request
+                .normalize_reasoning_template_args()
+                .expect("thinking payload should normalize");
+            request.chat_template_args.unwrap_or_default()
+        };
+        let args = normalize(json!({"type": "enabled", "effort": "low"}), json!({}));
+        assert_eq!(args.get("reasoning_effort"), Some(&json!("low")));
+        assert_eq!(args.get("thinking"), Some(&json!(true)));
+        let args = normalize(json!({"type": "adaptive", "effort": "none"}), json!({}));
+        assert_eq!(args.get("reasoning_effort"), Some(&json!("none")));
+        let args = normalize(json!({"type": "disabled", "effort": "max"}), json!({}));
+        assert_eq!(args.get("reasoning_effort"), None);
+        let args = normalize(
+            json!({"type": "enabled", "effort": "low"}),
+            json!({"reasoning_effort": "high"}),
+        );
+        assert_eq!(args.get("reasoning_effort"), Some(&json!("high")));
     }
 
     #[test]
