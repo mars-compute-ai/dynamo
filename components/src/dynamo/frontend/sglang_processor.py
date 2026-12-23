@@ -1085,6 +1085,7 @@ class SglangProcessor:
             latest_usage: dict[str, Any] = {}
             pending_terminal: dict[str, Any] | None = None
             first_chunk = True
+            is_usage_header_set = False
             input_tokens = len(tokens)
             cumulative_output_tokens = 0
             # Rust postprocessor is bypassed on this path, so emit the multimodal
@@ -1284,6 +1285,11 @@ class SglangProcessor:
                 prompt_logprobs.update(engine_response)
                 if usage := engine_response.get("completion_usage"):
                     update_usage_metadata(latest_usage, usage)
+                if kimi_k3_usage is not None and (
+                    not is_usage_header_set or backend_finished
+                ):
+                    kimi_k3_usage.set_headers(context, latest_usage)
+                    is_usage_header_set = True
                 if pending_terminal is not None:
                     if prompt_logprobs.needs_payload and not backend_finished:
                         continue

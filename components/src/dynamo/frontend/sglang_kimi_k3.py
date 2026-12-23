@@ -421,8 +421,11 @@ class KimiK3Usage:
     LIST_THINK_STUB = (163587, 39964, 163589)
     LIST_STUBS = (LIST_RESPONSE_STUB, LIST_THINK_STUB)
     LIST_DETAIL_KEYS = ("cached_tokens", "cache_write_tokens")
+    PROMPT_TOKENS_HEADER = "x-msh-usage-prompt-tokens"
+    CACHED_TOKENS_HEADER = "x-msh-usage-cached-tokens"
 
     def __init__(self, list_prompt_ids: list[int]) -> None:
+        self.num_prompt = len(list_prompt_ids)
         self.num_unbilled = self.unbilled_tokens(list_prompt_ids)
 
     @classmethod
@@ -470,3 +473,28 @@ class KimiK3Usage:
             details["cached_tokens"] = min(details["cached_tokens"], billed["prompt_tokens"])
         billed["prompt_tokens_details"] = details
         return billed
+
+    def set_headers(
+        self,
+        context: Any,  # noqa: ANN401 -- the runtime's request context
+        usage: dict[str, Any],
+    ) -> bool:
+        """State the billed prompt and cached tokens in the vendor's usage headers (MC-25).
+
+        Args:
+            context: the request context, or None
+            usage: the usage the engine has reported so far, possibly empty
+
+        Returns:
+            True when the response carries the headers; False when it cannot, as once committed
+        """
+        if context is None or not hasattr(context, "set_response_header"):
+            return False
+        billed = self.bill(dict(usage, prompt_tokens=usage.get("prompt_tokens", self.num_prompt)))
+        map_headers = {
+            self.PROMPT_TOKENS_HEADER: billed["prompt_tokens"],
+            self.CACHED_TOKENS_HEADER: billed["prompt_tokens_details"]["cached_tokens"],
+        }
+        return all(
+            context.set_response_header(name, str(value)) for name, value in map_headers.items()
+        )

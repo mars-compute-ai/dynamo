@@ -88,10 +88,32 @@ THINKING_OFF_ARGS = {"thinking": False, "enable_thinking": False, "thinking_mode
 
 
 class FakeContext:
-    """A request context carrying only metadata."""
+    """A request context carrying metadata, recording response headers until committed."""
 
-    def __init__(self, map_metadata: dict[str, str]) -> None:
+    def __init__(self, map_metadata: dict[str, str], num_header_calls: int = 1 << 30) -> None:
         self.metadata = map_metadata
+        self.map_headers: dict[str, str] = {}
+        self.num_header_calls = num_header_calls
+
+    def set_response_header(self, name: str, value: str) -> bool:
+        """Record a header while the response is not committed."""
+        if self.num_header_calls <= 0:
+            return False
+        self.num_header_calls -= 1
+        self.map_headers[name] = value
+        return True
+
+    def id(self) -> str:
+        """The request id."""
+        return "test-request"
+
+    def is_stopped(self) -> bool:
+        """Never stopped."""
+        return False
+
+    def is_killed(self) -> bool:
+        """Never killed."""
+        return False
 
 
 @pytest.mark.parametrize(
@@ -262,6 +284,7 @@ def serve(
     output: str,
     map_usage: dict | None = None,
     batch_tokens: int = 1,
+    context: object = None,
 ) -> tuple[list[dict], FakeRoutedEngine]:
     """The chat chunks the processor yields for a request the engine answers with output."""
     list_ids = encode_with_markers(tokenizer, output)
@@ -291,7 +314,7 @@ def serve(
     )
 
     async def collect() -> list[dict]:
-        return [item async for item in processor.generator(request, context=None)]
+        return [item async for item in processor.generator(request, context=context)]
 
     list_envelopes = asyncio.run(collect())
     return [envelope["data"] for envelope in list_envelopes if "data" in envelope], routed_engine
@@ -497,3 +520,36 @@ def test_usage_states_cached_and_written_tokens(tokenizer):
     )
     details = list_chunks[-1]["usage"]["prompt_tokens_details"]
     assert details == {"cached_tokens": 0, "cache_write_tokens": 0}
+
+
+def test_usage_headers_state_the_billed_prompt(tokenizer):
+    request = chat(chat_template_args=dict(THINKING_OFF_ARGS))
+    num_prompt = len(prompt_ids(tokenizer, copy.deepcopy(request)))
+    context = FakeContext({})
+    serve(
+        tokenizer,
+        request,
+        "Hello<|close|>response<|sep|><|close|>message<|sep|>",
+        map_usage={"prompt_tokens": num_prompt, "prompt_tokens_details": {"cached_tokens": 8}},
+        context=context,
+    )
+    assert context.map_headers == {
+        "x-msh-usage-prompt-tokens": str(num_prompt - 9),
+        "x-msh-usage-cached-tokens": "8",
+    }
+
+
+def test_usage_headers_are_set_before_the_first_chunk(tokenizer):
+    context = FakeContext({}, num_header_calls=2)
+    list_chunks, _ = serve(
+        tokenizer,
+        chat(),
+        "plan<|close|>think<|sep|><|open|>response<|sep|>Hi<|close|>response<|sep|>",
+        context=context,
+    )
+    assert list_chunks
+    num_prompt = len(prompt_ids(tokenizer, chat()))
+    assert context.map_headers == {
+        "x-msh-usage-prompt-tokens": str(num_prompt - 3),
+        "x-msh-usage-cached-tokens": "0",
+    }
