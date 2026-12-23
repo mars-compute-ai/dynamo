@@ -918,8 +918,8 @@ pub fn chat_completion_to_anthropic_response(
             content.insert(
                 0,
                 AnthropicResponseContentBlock::Thinking {
+                    signature: super::thinking_signature::ThinkingSignature::of(&thinking),
                     thinking,
-                    signature: String::new(),
                 },
             );
         }

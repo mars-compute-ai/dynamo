@@ -7,6 +7,7 @@
 //! and conversion logic to/from the internal chat completions representation.
 
 pub mod stream_converter;
+pub mod thinking_signature;
 pub mod types;
 
 pub use types::*;
