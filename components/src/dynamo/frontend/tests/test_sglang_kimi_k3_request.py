@@ -172,3 +172,52 @@ def test_sampling_defaults_keep_stated_values():
         protocol=KimiK3Request.PROTOCOL_MESSAGES,
     )
     assert (messages["temperature"], messages["top_p"]) == (0.7, 0.5)
+
+
+WINDOW = 1040384
+
+
+def test_output_cap_defaults_to_the_vendor_value():
+    request = chat()
+    KimiK3Request().adapt(request)
+    assert request["max_tokens"] == KimiK3Request.MAX_TOKENS_DEFAULT
+    stated = chat(max_completion_tokens=7)
+    KimiK3Request().adapt(stated)
+    assert stated.get("max_tokens") is None
+
+
+@pytest.mark.parametrize(
+    ("num_prompt_tokens", "max_tokens", "expected"),
+    [
+        (100, 131072, 131072),
+        (100, None, None),
+        (1_000_000, 131072, WINDOW - 1_000_000 - 1),
+        (WINDOW - 2, 5, 1),
+    ],
+)
+def test_output_cap_fits_the_window(num_prompt_tokens, max_tokens, expected):
+    assert (
+        KimiK3Request.fit_output_cap(
+            num_prompt_tokens=num_prompt_tokens,
+            max_tokens=max_tokens,
+            window=WINDOW,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("num_prompt_tokens", "max_tokens", "message"),
+    [
+        (WINDOW - 1, 5, "maximum input length"),
+        (WINDOW + 10, None, "maximum input length"),
+        (100, WINDOW + 1, "maximum context length"),
+    ],
+)
+def test_output_cap_that_cannot_fit_is_refused(num_prompt_tokens, max_tokens, message):
+    with pytest.raises(InvalidArgument, match=message):
+        KimiK3Request.fit_output_cap(
+            num_prompt_tokens=num_prompt_tokens,
+            max_tokens=max_tokens,
+            window=WINDOW,
+        )

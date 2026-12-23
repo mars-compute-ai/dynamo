@@ -742,8 +742,10 @@ class SglangProcessor:
         structural_tag_schema: str = "auto",
         prompt_renderer: PromptRenderer | None = None,
         token_budget: TokenBudget | None = None,
+        context_length: int | None = None,
     ):
         self.tokenizer = tokenizer
+        self.context_length = context_length
         # Detect force_reasoning once from the chat template, matching
         # sglang's template_manager. Per-request overrides still apply
         # (see resolve_request_force_reasoning).
@@ -1034,6 +1036,17 @@ class SglangProcessor:
         context: Any | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Shared streaming logic for both single-process and pool paths."""
+        if (
+            self.context_length is not None
+            and not dynamo_preproc.get("multi_modal_data")
+            and self.is_kimi_k3(request)
+        ):
+            stop_conditions = dynamo_preproc["stop_conditions"]
+            stop_conditions["max_tokens"] = KimiK3Request.fit_output_cap(
+                num_prompt_tokens=len(tokens),
+                max_tokens=stop_conditions.get("max_tokens"),
+                window=self.context_length,
+            )
         # Media expansion is backend-owned on this path, so only text-only
         # requests have an exact frontend-visible prompt length.
         if self.token_budget is not None and not dynamo_preproc.get("multi_modal_data"):
@@ -1403,6 +1416,28 @@ class SglangEngineFactory:
                     self.stream_interval,
                 )
 
+    @staticmethod
+    def context_length_of(mdc: ModelDeploymentCard) -> int | None:
+        """The model's context window as its deployment card states it.
+
+        Args:
+            mdc: the model deployment card
+
+        Returns:
+            the window in tokens, or None when the card states none
+        """
+        runtime_config = mdc.runtime_config()
+        context_length = (
+            runtime_config.get("context_length")
+            if isinstance(runtime_config, dict)
+            else None
+        )
+        if context_length is None:
+            context_length = json.loads(mdc.to_json_str()).get("context_length")
+        if type(context_length) is not int or context_length <= 0:
+            return None
+        return context_length
+
     async def chat_engine_factory(
         self,
         instance_id: ModelCardInstanceId,
@@ -1545,6 +1580,7 @@ class SglangEngineFactory:
             structural_tag_schema=structural_tag_schema,
             prompt_renderer=prompt_renderer,
             token_budget=_runtime_token_budget(mdc),
+            context_length=self.context_length_of(mdc),
         )
         gen.exclude_tools_when_tool_choice_none = (
             self.config.exclude_tools_when_tool_choice_none

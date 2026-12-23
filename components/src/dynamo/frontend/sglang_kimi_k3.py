@@ -37,6 +37,8 @@ class KimiK3Request:
     THINKING_OFF_TEMPERATURE_MIN = 0
     THINKING_OFF_TEMPERATURE_MAX = 1
     TOP_P_DEFAULT = 0.95
+    MAX_TOKENS_DEFAULT = 131072
+    LIST_CAP_KEYS = ("max_completion_tokens", "max_tokens")
     THINKING_OFF_TEMPERATURE_DEFAULT = 0.6
 
     def adapt(
@@ -57,6 +59,7 @@ class KimiK3Request:
         if protocol == self.PROTOCOL_CHAT:
             self.check_chat_sampling(request)
         self.fill_sampling_defaults(request)
+        self.fill_output_cap(request)
 
     @classmethod
     def protocol_of(cls, context: Any) -> str:  # noqa: ANN401 -- the runtime's request context
@@ -154,6 +157,58 @@ class KimiK3Request:
             request["top_p"] = cls.TOP_P_DEFAULT
         if request.get("temperature") is None and cls.is_thinking_off(request):
             request["temperature"] = cls.THINKING_OFF_TEMPERATURE_DEFAULT
+
+    @classmethod
+    def fill_output_cap(cls, request: dict[str, Any]) -> None:
+        """Cap the output at the vendor's default where the request states no cap (A4).
+
+        Args:
+            request: the chat request, changed in place
+        """
+        if all(request.get(key) is None for key in cls.LIST_CAP_KEYS):
+            request["max_tokens"] = cls.MAX_TOKENS_DEFAULT
+
+    @staticmethod
+    def fit_output_cap(
+        num_prompt_tokens: int,
+        max_tokens: int | None,
+        window: int,
+    ) -> int | None:
+        """The output cap lowered to the room the context window leaves (MC-40, 4.27).
+
+        A cap that fits is kept. One that does not is lowered to the window less the prompt and
+        one token, as the vendor answers instead of refusing. A cap above the window itself
+        (4.28), or a prompt that leaves no room, is refused as the engine refuses it.
+
+        Args:
+            num_prompt_tokens: the rendered prompt's tokens
+            max_tokens: the output cap, or None for none
+            window: the model's context window
+
+        Returns:
+            the cap to generate with
+
+        Raises:
+            InvalidArgument: the prompt leaves no room, or the cap is above the window
+        """
+        room = window - num_prompt_tokens - 1
+        if room < 1:
+            raise InvalidArgument(
+                f"This model's maximum input length is {window - 1} tokens. However, your "
+                f"messages resulted in {num_prompt_tokens} tokens. Please reduce the length of "
+                "the messages."
+            )
+        if max_tokens is None or max_tokens <= room:
+            return max_tokens
+        if max_tokens > window:
+            raise InvalidArgument(
+                "Requested token count exceeds the model's maximum context length of "
+                f"{window} tokens. You requested a total of {num_prompt_tokens + max_tokens} "
+                f"tokens: {num_prompt_tokens} tokens from the input messages and {max_tokens} "
+                "tokens for the completion. Please reduce the number of tokens in the input "
+                "messages or the completion to fit within the limit."
+            )
+        return room
 
     @staticmethod
     def _is_number(value: Any) -> bool:  # noqa: ANN401 -- any parsed JSON
