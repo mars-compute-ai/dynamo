@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass
 from typing import Any, TypeAlias
@@ -59,6 +60,20 @@ logger = logging.getLogger(__name__)
 # - JsonArrayParser: direct JSON array parsing under constrained decoding
 #   (tool_choice="required" or named function)
 ToolCallParserType: TypeAlias = FunctionCallParser | JsonArrayParser
+
+STREAM_TOOL_CALLS_ENV = "DYN_SGLANG_STREAM_TOOL_CALLS"
+
+
+def stream_tool_calls_enabled() -> bool:
+    """Whether model-format tool calls stream as the model writes them.
+
+    With DYN_SGLANG_STREAM_TOOL_CALLS=1, a call's header (index, id, name) goes out as soon as the
+    parser reports the name and each argument fragment as soon as the parser reports it, the way
+    SGLang's own server streams them. The delimiter gate then routes text by the delimiter ids only
+    and no longer holds a call back to check it for spelled-out delimiters. Off by default: calls go
+    out whole at finish.
+    """
+    return os.environ.get(STREAM_TOOL_CALLS_ENV, "0").lower() in ("1", "true")
 
 
 @dataclass
@@ -1211,6 +1226,12 @@ class SglangStreamingPostProcessor:
         # finish, so holding the body changes nothing the client sees.
         self._call_pieces: list[tuple[str, list[str]]] = []
         self._released_whole_call = False
+        # DYN_SGLANG_STREAM_TOOL_CALLS: model-format (FunctionCallParser) calls stream; the arguments
+        # sent so far per tool index, present once the call's header has gone out.
+        self._stream_tool_calls = stream_tool_calls_enabled() and isinstance(
+            self.tool_call_parser, FunctionCallParser
+        )
+        self._streamed_tool_args: dict[int, str] = {}
 
     def _strip_matched_stop_token_ids(
         self, token_ids: list[int], stop_reason: Any
@@ -1250,6 +1271,80 @@ class SglangStreamingPostProcessor:
         ):
             del token_ids[-len(matched_ids) :]
         return token_ids
+
+    def _known_tool_names(self) -> set[str]:
+        """The tool names a call may carry; empty when the request names none."""
+        if self._named_zero_arg_tool is not None:
+            return {self._named_zero_arg_tool}
+        return {t.function.name for t in self._sglang_tools} if self._sglang_tools else set()
+
+    def _stream_tool_call_deltas(self, tool_calls: list[Any]) -> list[dict[str, Any]]:
+        """OpenAI tool_call deltas for what the streaming parser reported in this chunk.
+
+        A call's header (index, id, type, name) goes out the first time its name is known, and is a
+        tool the request offers; argument fragments follow as the parser reports them. Fragments
+        that come before the header are sent with it.
+        """
+        known_names = self._known_tool_names()
+        by_index: dict[int, dict[str, Any]] = {}
+        for tc in tool_calls:
+            idx = tc.tool_index
+            name = self._tool_call_names.get(idx)
+            if idx not in self._streamed_tool_args:
+                if not name or (known_names and name not in known_names):
+                    continue
+                self._tool_call_ids[idx] = self._tool_call_id(name, idx)
+                pending = "".join(self._tool_call_args.get(idx, []))
+                self._streamed_tool_args[idx] = pending
+                by_index[idx] = {
+                    "index": idx,
+                    "id": self._tool_call_ids[idx],
+                    "type": "function",
+                    "function": {"name": name, "arguments": pending},
+                }
+                continue
+            if tc.parameters:
+                self._streamed_tool_args[idx] += tc.parameters
+                entry = by_index.setdefault(
+                    idx, {"index": idx, "function": {"arguments": ""}}
+                )
+                entry["function"]["arguments"] += tc.parameters
+        return [by_index[i] for i in sorted(by_index)]
+
+    def _finish_streamed_tool_calls(self) -> list[dict[str, Any]]:
+        """At finish, what the final tool calls add to what already streamed.
+
+        A call that never streamed goes out whole; a streamed call gets the rest of its final
+        arguments. Streamed text cannot be taken back, so a streamed call whose final arguments do
+        not extend what was sent (the finish-time re-parse disagreed) is logged and left as sent.
+        """
+        out: list[dict[str, Any]] = []
+        for idx in sorted(self._tool_call_names):
+            full = "".join(self._tool_call_args.get(idx, []))
+            sent = self._streamed_tool_args.get(idx)
+            if sent is None:
+                out.append(
+                    {
+                        "index": idx,
+                        "id": self._tool_call_ids[idx],
+                        "type": "function",
+                        "function": {"name": self._tool_call_names[idx], "arguments": full},
+                    }
+                )
+            elif full.startswith(sent):
+                if len(full) > len(sent):
+                    out.append({"index": idx, "function": {"arguments": full[len(sent) :]}})
+            else:
+                logger.warning(
+                    "Streamed tool call %d disagrees with the finish-time parse; kept as streamed",
+                    idx,
+                )
+        for idx in sorted(set(self._streamed_tool_args) - set(self._tool_call_names)):
+            logger.warning(
+                "Streamed tool call %d was dropped by the finish-time parse; kept as streamed",
+                idx,
+            )
+        return out
 
     def _tool_call_id(self, name: str, index: int) -> str:
         return _tool_call_id_for_parser(
@@ -1777,6 +1872,12 @@ class SglangStreamingPostProcessor:
         assert self._marker_strings is not None
         closing = self._marker_strings[1]
         present = [m for m in markers if m in normal_text]
+        if self._stream_tool_calls:
+            # Streaming: the delimiter ids alone open and close the parser's input; nothing is held.
+            if present:
+                self._in_tool_call = present[-1] != closing
+                return normal_text, ""
+            return (normal_text, "") if self._in_tool_call else ("", normal_text)
         if present:
             self._call_pieces.append((normal_text, present))
             self._in_tool_call = present[-1] != closing
@@ -1953,6 +2054,7 @@ class SglangStreamingPostProcessor:
             )
 
         # -- Tool call parsing (accumulate deltas) --
+        streamed_calls: list[dict[str, Any]] = []
         content_text = normal_text
         parser_text = normal_text
         if self.tool_call_parser and self._marker_by_id:
@@ -1986,10 +2088,15 @@ class SglangStreamingPostProcessor:
                     self._tool_call_names[idx] = tc.name
                 if tc.parameters:
                     self._tool_call_args.setdefault(idx, []).append(tc.parameters)
+            if self._stream_tool_calls:
+                streamed_calls = self._stream_tool_call_deltas(tool_calls)
 
         # -- Assemble delta --
         delta: dict[str, Any] = {}
         has_content = False
+        if streamed_calls:
+            delta["tool_calls"] = streamed_calls
+            has_content = True
 
         if content_text:
             delta["content"] = content_text
@@ -2170,7 +2277,23 @@ class SglangStreamingPostProcessor:
                     delta["content"] = (delta.get("content") or "") + fallback_content
                     has_content = True
 
-        if finish_reason and self._tool_call_names:
+        if finish_reason and self._stream_tool_calls and (
+            self._tool_call_names or self._streamed_tool_args
+        ):
+            remainder = self._finish_streamed_tool_calls()
+            if remainder:
+                by_index = {tc["index"]: tc for tc in delta.get("tool_calls") or []}
+                for tc in remainder:
+                    prev = by_index.get(tc["index"])
+                    if prev is None:
+                        by_index[tc["index"]] = tc
+                    else:
+                        prev["function"]["arguments"] = prev["function"].get(
+                            "arguments", ""
+                        ) + tc["function"].get("arguments", "")
+                delta["tool_calls"] = [by_index[i] for i in sorted(by_index)]
+                has_content = True
+        elif finish_reason and self._tool_call_names:
             tool_calls_out: list[dict[str, Any]] = []
             for idx in sorted(self._tool_call_names):
                 tool_calls_out.append(
