@@ -1777,7 +1777,8 @@ async fn input_tokens_path_normalizes_a_trailing_slash_parent() {
             );
 
             // The doubled-slash form is what the bug produced; it must not be
-            // what got registered instead.
+            // what got registered instead. It falls under the stored-response
+            // paths, which are refused as stateful (R15).
             let doubled = svc
                 .client
                 .post(format!("{}/custom//input_tokens", svc.base_url))
@@ -1785,7 +1786,11 @@ async fn input_tokens_path_normalizes_a_trailing_slash_parent() {
                 .send()
                 .await
                 .expect("POST /custom//input_tokens failed");
-            assert_eq!(doubled.status(), reqwest::StatusCode::NOT_FOUND);
+            assert_eq!(doubled.status(), reqwest::StatusCode::BAD_REQUEST);
+            assert_eq!(
+                doubled.json::<Value>().await.unwrap()["param"],
+                "response_id"
+            );
 
             svc.shutdown().await;
         },

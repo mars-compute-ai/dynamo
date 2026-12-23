@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod agents;
 pub mod anthropic;
+pub mod cache_meter;
 pub mod codec;
 pub mod common;
 pub mod openai;

@@ -63,6 +63,15 @@ pyo3::create_exception!(
     pyo3::exceptions::PyValueError
 );
 
+// Raised by any other response stream for a backend error that is not an
+// InvalidRequest. It subclasses `ValueError`, which such a stream raised before;
+// its text is the backend's diagnostic, never a client-visible message.
+pyo3::create_exception!(
+    dynamo._core,
+    RelayedStreamError,
+    pyo3::exceptions::PyValueError
+);
+
 /// Holds the JSON-serialized `DynamoError` a [`RoutedEngineError`] carries.
 const ROUTED_ENGINE_ERROR_ATTR: &str = "_dynamo_error";
 
@@ -274,6 +283,66 @@ define_dynamo_exceptions!(
     (WorkerOverloaded, BackendError::WorkerOverloaded),
 );
 
+/// The client-visible text of a `ValueError` a Python engine raised.
+///
+/// Engines such as SGLang refuse a request they cannot serve (`min_new_tokens`
+/// past the output cap, an image that does not decode) by raising a
+/// `ValueError` whose text names the problem; clients and their checks rely on
+/// that text, as SGLang's own HTTP server returned it. It becomes the public
+/// message of the InvalidRequest error, cut to its first line and
+/// [`ValueErrorText::LENGTH_MAX_CHARS`], with absolute filesystem paths written
+/// as [`ValueErrorText::PATH_PLACEHOLDER`]. A `ValueError` that relays another
+/// backend's error, and any other exception, stays diagnostic-only.
+pub(crate) struct ValueErrorText;
+
+impl ValueErrorText {
+    /// Longest public text, in characters.
+    const LENGTH_MAX_CHARS: usize = 512;
+    /// What a filesystem path in the text reads as.
+    const PATH_PLACEHOLDER: &str = "<path>";
+    /// Characters that may open a path word before its leading `/`.
+    const LIST_PATH_OPENERS: [char; 5] = ['\'', '"', '(', '[', '='];
+
+    /// The public message of a raised `ValueError`, or `None` for any other
+    /// exception or a `ValueError` without text.
+    pub(crate) fn public_message(py: Python<'_>, err: &PyErr) -> Option<String> {
+        if !err.is_instance_of::<pyo3::exceptions::PyValueError>(py)
+            || err.is_instance_of::<RoutedEngineError>(py)
+            || err.is_instance_of::<RelayedStreamError>(py)
+        {
+            return None;
+        }
+        let text = err.value(py).str().ok()?.to_string_lossy().into_owned();
+        Self::sanitize(&text)
+    }
+
+    /// `text` as clients may see it, or `None` when nothing is left.
+    fn sanitize(text: &str) -> Option<String> {
+        let first_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+        let redacted = first_line
+            .split(' ')
+            .map(Self::redact_path)
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(redacted.chars().take(Self::LENGTH_MAX_CHARS).collect())
+    }
+
+    /// A word with an absolute filesystem path in it, the path replaced; a URL
+    /// keeps its path.
+    fn redact_path(word: &str) -> String {
+        let path_start = word.trim_start_matches(Self::LIST_PATH_OPENERS);
+        let opener = &word[..word.len() - path_start.len()];
+        let is_path = path_start.starts_with('/')
+            && !path_start.starts_with("//")
+            && path_start[1..].contains('/');
+        if is_path {
+            format!("{opener}{}", Self::PATH_PLACEHOLDER)
+        } else {
+            word.to_owned()
+        }
+    }
+}
+
 /// Generic label for an InvalidRequest that carries no explicit
 /// public message.
 const GENERIC_INVALID_REQUEST_MESSAGE: &str = "Invalid request";
@@ -291,8 +360,9 @@ fn invalid_request_client_message(error: &DynamoError) -> Option<String> {
 /// InvalidRequest raises a typed `InvalidArgument`, carrying the producer's
 /// public message or the generic label when there is none; diagnostic text must
 /// never be promoted into a public `InvalidArgument` message. Any other error
-/// raises a `ValueError`, which on a `RoutedEngine`'s stream (`routed_engine`)
-/// is a [`RoutedEngineError`] that keeps the backend's `DynamoError`.
+/// raises a `ValueError`: a [`RoutedEngineError`] that keeps the backend's
+/// `DynamoError` on a `RoutedEngine`'s stream (`routed_engine`), a
+/// [`RelayedStreamError`] on any other.
 pub(crate) fn check_response_error<R>(
     response: Annotated<R>,
     routed_engine: bool,
@@ -315,7 +385,7 @@ pub(crate) fn check_response_error<R>(
     Err(if routed_engine {
         routed_engine_error(&error, message)
     } else {
-        pyo3::exceptions::PyValueError::new_err(message)
+        RelayedStreamError::new_err(message)
     })
 }
 
@@ -473,6 +543,34 @@ mod tests {
             .class(ErrorClass::WorkerUnavailable)
             .build();
         assert!(!is_worker_draining(&generic));
+    }
+
+    #[test]
+    fn value_error_text_keeps_the_engine_message_without_paths() {
+        assert_eq!(
+            ValueErrorText::sanitize(
+                "min_new_tokens must be in [0, max_new_tokens(131072)], got 999999."
+            )
+            .as_deref(),
+            Some("min_new_tokens must be in [0, max_new_tokens(131072)], got 999999.")
+        );
+        assert_eq!(
+            ValueErrorText::sanitize(
+                "Could not load image: cannot open '/opt/sglang/tmp/x.png' from https://a.example/i/b.png\nTraceback (most recent call last):"
+            )
+            .as_deref(),
+            Some("Could not load image: cannot open '<path> from https://a.example/i/b.png")
+        );
+        assert_eq!(ValueErrorText::sanitize(" \n "), None);
+        let long = "x".repeat(ValueErrorText::LENGTH_MAX_CHARS + 10);
+        assert_eq!(
+            ValueErrorText::sanitize(&long).map(|text| text.chars().count()),
+            Some(ValueErrorText::LENGTH_MAX_CHARS)
+        );
+        assert_eq!(
+            ValueErrorText::sanitize("a/b and /c").as_deref(),
+            Some("a/b and /c")
+        );
     }
 
     #[test]

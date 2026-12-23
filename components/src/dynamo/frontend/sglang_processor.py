@@ -732,6 +732,8 @@ def _build_dynamo_preproc(
 
 
 class SglangProcessor:
+    RENDER_ONLY_METADATA_KEY = "dynamo.render_only"
+
     def __init__(
         self,
         tokenizer,
@@ -872,6 +874,60 @@ class SglangProcessor:
             ),
             KimiK3PromptRenderer,
         )
+
+    @classmethod
+    def is_render_only(cls, context: Any | None) -> bool:
+        """Whether the HTTP layer asks for the rendered prompt without an answer.
+
+        The frontend's /tokenize and count_tokens name the purpose in the request context's
+        metadata; the request is rendered as for generation and never reaches a worker.
+
+        Args:
+            context: the request context, or None
+
+        Returns:
+            True when the metadata names a render-only purpose
+        """
+        metadata = getattr(context, "metadata", None)
+        return bool(metadata and metadata.get(cls.RENDER_ONLY_METADATA_KEY))
+
+    def _render_only_answer(
+        self,
+        request_id: str,
+        request: dict[str, Any],
+        tokens: list[int],
+    ) -> dict[str, Any]:
+        """The one chunk answering a render-only request: the prompt's usage and, when asked, ids."""
+        num_prompt = len(tokens)
+        usage: dict[str, Any] = {
+            "prompt_tokens": num_prompt,
+            "completion_tokens": 0,
+            "total_tokens": num_prompt,
+        }
+        if self.is_kimi_k3(request):
+            usage = KimiK3Usage(tokens).bill(usage)
+        data: dict[str, Any] = {
+            "id": f"chatcmpl-{request_id}",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": ""},
+                    "finish_reason": "length",
+                }
+            ],
+            "created": int(time.time()),
+            "model": request["model"],
+            "object": "chat.completion.chunk",
+            "usage": usage,
+            "llm_metrics": {
+                "input_tokens": num_prompt,
+                "output_tokens": 0,
+                "chunk_tokens": 0,
+            },
+        }
+        if nvext_extra_field_requested(request, "prompt_token_ids"):
+            data["nvext"] = {"prompt_token_ids": tokens}
+        return {"_dynamo_annotated": True, "data": data}
 
     def _build_postprocessor(
         self,
@@ -1064,6 +1120,13 @@ class SglangProcessor:
 
         A streamed Kimi-K3 Chat answer goes out in the vendor's frames (KimiK3StreamFrames).
         """
+        if self.is_render_only(context) and not dynamo_preproc.get("multi_modal_data"):
+            yield self._render_only_answer(
+                request_id=request_id,
+                request=request,
+                tokens=tokens,
+            )
+            return
         if not self.is_kimi_k3(request):
             async for item in self._generate_chunks(
                 request_id, request, dynamo_preproc, tokens, post, None, context=context

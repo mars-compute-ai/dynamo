@@ -40,6 +40,7 @@ use super::{
     ResponseParams, chat_logprobs_to_output_text, output_text_logprobs_to_events,
     responses_incomplete_reason,
 };
+use crate::protocols::cache_meter::{CacheMeter, PromptCacheOptions};
 use crate::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use crate::protocols::unified::ResponsesContext;
 
@@ -589,6 +590,11 @@ impl ResponseStreamConverter {
                 },
                 total_tokens: u.total_tokens,
             });
+            if self.params.prompt_cache_options.is_some()
+                && let Some(usage) = self.usage.as_mut()
+            {
+                CacheMeter::meter_responses_usage(usage);
+            }
         }
 
         // Terminal status must be known before phase/text boundaries can flush
@@ -1078,15 +1084,19 @@ impl ResponseStreamConverter {
                 }
             };
             if let OutputItem::CustomToolCall(call) = &item {
-                let delta = ResponseStreamEvent::ResponseCustomToolCallInputDelta(
-                    ResponseCustomToolCallInputDeltaEvent {
-                        sequence_number: self.next_seq(),
-                        item_id: item_id.clone(),
-                        output_index,
-                        delta: call.input.clone(),
-                    },
-                );
-                events.push(self.make_sse_event(&delta));
+                // The deltas spell the input as a JSON object (MC-33); the
+                // done event and the item keep the raw text.
+                for delta in CustomToolInputDeltas::of(&call.input) {
+                    let delta = ResponseStreamEvent::ResponseCustomToolCallInputDelta(
+                        ResponseCustomToolCallInputDeltaEvent {
+                            sequence_number: self.next_seq(),
+                            item_id: item_id.clone(),
+                            output_index,
+                            delta,
+                        },
+                    );
+                    events.push(self.make_sse_event(&delta));
+                }
                 let done = ResponseStreamEvent::ResponseCustomToolCallInputDone(
                     ResponseCustomToolCallInputDoneEvent {
                         sequence_number: self.next_seq(),
@@ -1542,6 +1552,11 @@ impl ResponseStreamConverter {
             presence_penalty: self.params.presence_penalty.unwrap_or(0.0),
             frequency_penalty: self.params.frequency_penalty.unwrap_or(0.0),
             store: self.params.store.unwrap_or(false),
+            prompt_cache_options: self
+                .params
+                .prompt_cache_options
+                .as_ref()
+                .map(PromptCacheOptions::value),
         };
         serde_json::to_string(&ResponseEventForSpec::new(
             get_event_type(event),
@@ -1552,6 +1567,30 @@ impl ResponseStreamConverter {
     }
 }
 
+/// The streamed deltas of a custom tool's input, which Kimi-K3.1-Pro's
+/// vendor API spells as a JSON object `{"arg1": "<input>"}` (MC-33): the
+/// opening with the escaped text, then the close.
+struct CustomToolInputDeltas;
+
+impl CustomToolInputDeltas {
+    /// The opening of the object, before the escaped input.
+    const OPENING: &str = "{\"arg1\":\"";
+    /// The close of the object.
+    const CLOSING: &str = "\"}";
+
+    fn of(input: &str) -> [String; 2] {
+        let quoted = serde_json::Value::from(input).to_string();
+        let escaped = quoted
+            .strip_prefix('"')
+            .and_then(|quoted| quoted.strip_suffix('"'))
+            .unwrap_or_default();
+        [
+            format!("{}{escaped}", Self::OPENING),
+            Self::CLOSING.to_string(),
+        ]
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ResponseSpecFields<'a> {
     template_tools: Option<&'a [super::RequestTool]>,
@@ -1559,6 +1598,7 @@ struct ResponseSpecFields<'a> {
     presence_penalty: f32,
     frequency_penalty: f32,
     store: bool,
+    prompt_cache_options: Option<&'a serde_json::Value>,
 }
 
 struct ResponseEventForSpec<'a> {
@@ -1661,6 +1701,9 @@ impl Serialize for ResponseForSpec<'_> {
         map.serialize_entry("presence_penalty", &self.spec.presence_penalty)?;
         map.serialize_entry("frequency_penalty", &self.spec.frequency_penalty)?;
         map.serialize_entry("store", &self.spec.store)?;
+        if let Some(options) = self.spec.prompt_cache_options {
+            map.serialize_entry("prompt_cache_options", options)?;
+        }
 
         map.end()
     }
@@ -3803,6 +3846,47 @@ mod tests {
                 }),
             );
         }
+    }
+
+    /// `prompt_cache_options` asks for cache-write metering and is echoed on
+    /// every response object the stream carries (R10).
+    #[test]
+    fn prompt_cache_options_meter_writes_and_are_echoed() {
+        use dynamo_protocols::types::{CompletionUsage, PromptTokensDetails};
+
+        let params = ResponseParams {
+            prompt_cache_options: PromptCacheOptions::from_body(
+                br#"{"prompt_cache_options":{"ttl":"1h"}}"#,
+            ),
+            ..default_params()
+        };
+        let mut conv = ResponseStreamConverter::new("test-model".into(), params);
+        let mut chunk = finish_chunk(FinishReason::Stop);
+        chunk.inner.usage = Some(CompletionUsage {
+            prompt_tokens: 600,
+            completion_tokens: 2,
+            total_tokens: 602,
+            prompt_tokens_details: Some(PromptTokensDetails {
+                cached_tokens: Some(256),
+                ..Default::default()
+            }),
+            completion_tokens_details: None,
+        });
+        let mut events = Vec::new();
+        conv.append_chunk_events(&chunk, &mut events);
+        let event = ResponseStreamEvent::ResponseCompleted(ResponseCompletedEvent {
+            sequence_number: conv.next_seq(),
+            response: conv.make_response(Status::Completed, vec![]),
+        });
+        let json = optimized_event_json(&conv, &event);
+        assert_eq!(
+            json["response"]["usage"]["input_tokens_details"],
+            serde_json::json!({"cached_tokens": 256, "cache_write_tokens": 256}),
+        );
+        assert_eq!(
+            json["response"]["prompt_cache_options"],
+            serde_json::json!({"ttl": "1h"})
+        );
     }
 
     #[test]

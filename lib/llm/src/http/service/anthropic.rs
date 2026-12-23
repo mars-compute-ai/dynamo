@@ -51,6 +51,7 @@ use crate::protocols::anthropic::types::{
     AnthropicMessageContent, AnthropicTool, AnthropicToolChoice, AnthropicToolChoiceMode,
     SystemContent, chat_completion_to_anthropic_response,
 };
+use crate::protocols::cache_meter::{CacheMeter, CacheTtl};
 use crate::protocols::common::extensions::{
     AGENT_CONTEXT_CONTEXT_KEY, SESSION_AFFINITY_CONTEXT_KEY, agent_context_from_headers,
     apply_cache_salt_header_override, apply_header_routing_overrides,
@@ -71,7 +72,10 @@ use super::error::{
     ClientErrorAction, Protocol, SanitizedError, anthropic_context_length_message,
     find_canonical_error_in_chain, http_action_for_error, invalid_argument, public_message_for,
 };
-use super::metadata::{RequestProtocol, attach_x_request_id, extract_metadata_from_http};
+use super::error_envelope::FrontQuote;
+use super::metadata::{
+    RenderOnly, RequestProtocol, attach_x_request_id, extract_metadata_from_http,
+};
 use super::openai::{get_body_limit, get_or_create_request_id, warn_nvext_disabled};
 
 mod validation;
@@ -489,9 +493,14 @@ async fn handler_anthropic_messages(
         }
     }
     let raw_body = request.body();
+    let body_entrance = MessagesBodyEntrance::check(&raw_body).map_err(|message| {
+        AnthropicHandlerError::validation(message).into_marked_response(&mut inflight_guard)
+    })?;
+    let cache_meter = body_entrance.cache_meter();
     let mut request = request.into_request(&headers).map_err(|error| {
         AnthropicHandlerError::validation(error).into_marked_response(&mut inflight_guard)
     })?;
+    body_entrance.apply(&mut request);
 
     validate_anthropic_messages(&request.messages).map_err(|error| {
         AnthropicHandlerError::from_request_validation(error)
@@ -540,6 +549,9 @@ async fn handler_anthropic_messages(
     super::openai::attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
     super::openai::attach_derived_session_affinity(&mut request, SessionApi::Messages, &raw_body);
     RequestProtocol::Messages.mark(&mut request);
+    if let Some(cache_meter) = cache_meter {
+        request.insert(CacheMeter::CONTEXT_KEY, cache_meter);
+    }
     let response_headers = ResponseHeaders::default();
     if !streaming || state.streaming_backend_error_check() != BackendErrorCheck::Skip {
         request.insert(RESPONSE_HEADERS_CONTEXT_KEY, response_headers.clone());
@@ -591,6 +603,10 @@ async fn anthropic_messages(
 ) -> Result<Response, Response> {
     let streaming = request.stream;
     let request_id = request.id().to_string();
+    let cache_meter = request
+        .get::<CacheMeter>(CacheMeter::CONTEXT_KEY)
+        .ok()
+        .map(|cache_meter| *cache_meter);
 
     // Apply template defaults before capturing model (must happen first so
     // engine lookup and metrics use the resolved model name).
@@ -650,7 +666,7 @@ async fn anthropic_messages(
                 ErrorClass::NotFound,
                 StatusCode::NOT_FOUND,
                 "not_found_error",
-                format!("Model '{}' not found", model),
+                state.manager().model_not_found_message(&model),
                 ErrorType::NotFound,
             )
             .into_marked_response(&mut inflight_guard),
@@ -899,12 +915,17 @@ async fn anthropic_messages(
 
         stream_handle.arm();
 
+        // Usage as Anthropic streams it (R14): message_start states the
+        // engine's prompt count from the first chunk, token deltas carry none.
         let mut converter = match anthropic_ctx {
             Some(ctx) => {
                 AnthropicStreamConverter::with_context(model_for_resp, estimated_input_tokens, ctx)
             }
             None => AnthropicStreamConverter::new(model_for_resp, estimated_input_tokens),
-        };
+        }
+        .with_deferred_start()
+        .without_delta_usage()
+        .with_cache_meter(cache_meter);
 
         let mut http_queue_guard = Some(http_queue_guard);
         let mut engine_stream = engine_stream;
@@ -917,11 +938,6 @@ async fn anthropic_messages(
         let producer_error_signal = error_signal.clone();
         let full_stream = async_stream::stream! {
             let mut events = Vec::with_capacity(4);
-            converter.append_start_events(&mut events);
-            for event in events.drain(..) {
-                yield event.map_err(axum::Error::new);
-            }
-
             let mut saw_error = false;
             let mut stream_error_body = None;
             let mut cancelled = false;
@@ -1079,6 +1095,20 @@ async fn anthropic_messages(
 
         inflight_guard.mark_ok();
 
+        let Some(cache_meter) = cache_meter else {
+            return Ok(Json(response).into_response());
+        };
+        let mut response = serde_json::to_value(&response).map_err(|error| {
+            anthropic_error(
+                ErrorClass::Internal,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                &format!("Failed to serialize the response: {error}"),
+            )
+        })?;
+        if let Some(serde_json::Value::Object(usage)) = response.get_mut("usage") {
+            cache_meter.meter_messages_usage(usage);
+        }
         Ok(Json(response).into_response())
     }
 }
@@ -1131,9 +1161,8 @@ async fn handler_count_tokens(
 /// A count_tokens request answered by the chat engine: the prompt rendered and
 /// billed exactly as a one-token Messages request with the same input would be,
 /// as SGLang's own count did. The engine sees the request-context metadata
-/// [`EngineTokenCount::METADATA_RENDER_ONLY`], which lets a chat processor that
-/// knows it answer with the usage alone; one that does not runs the one-token
-/// request.
+/// [`RenderOnly::CountTokens`], which lets a chat processor that knows it
+/// answer with the usage alone; one that does not runs the one-token request.
 pub(crate) struct EngineTokenCount {
     state: Arc<service_v2::State>,
     template: Option<RequestTemplate>,
@@ -1145,11 +1174,6 @@ pub(crate) struct EngineTokenCount {
 impl EngineTokenCount {
     /// Environment switch; any truthy value counts through the engine.
     pub(crate) const ENV_ENABLE: &str = "DYN_HTTP_COUNT_TOKENS_BY_ENGINE";
-    /// Request-context metadata key that asks the chat processor to render the
-    /// prompt and answer with its usage, without generating.
-    pub(crate) const METADATA_RENDER_ONLY: &str = "dynamo.render_only";
-    /// Value of [`Self::METADATA_RENDER_ONLY`] for a token count.
-    pub(crate) const RENDER_ONLY_COUNT_TOKENS: &str = "count_tokens";
     /// Output cap of the request the count is made from.
     const MAX_TOKENS: u32 = 1;
 
@@ -1177,7 +1201,7 @@ impl EngineTokenCount {
             Context::with_id_and_metadata(message_request, self.request_id.clone(), metadata);
         attach_x_request_id(&mut request, &self.headers);
         RequestProtocol::Messages.mark(&mut request);
-        request.insert_metadata(Self::METADATA_RENDER_ONLY, Self::RENDER_ONLY_COUNT_TOKENS);
+        RenderOnly::CountTokens.mark(&mut request);
         let metric_model = self
             .state
             .manager()
@@ -1412,7 +1436,10 @@ async fn get_model(
 
     let models: HashSet<String> = state.manager().model_display_names();
     if !models.contains(model_id) {
-        return Err(super::openai::ErrorMessage::model_not_found());
+        return Err(super::openai::ErrorMessage::unknown_model(
+            state.manager(),
+            model_id,
+        ));
     }
 
     // Registered but incomplete worker set → 503, mirroring the OpenAI retrieve
@@ -1527,6 +1554,129 @@ fn gate_anthropic_nvext(
 
     warn_nvext_disabled("anthropic_messages", discarded);
     Ok(())
+}
+
+/// Entrance checks on a Messages request body as sent, before it is parsed,
+/// on what the typed request cannot carry (R13): message roles other than
+/// `user` and `assistant`, every `cache_control` directive, and the older
+/// top-level `output_format` spelling.
+#[derive(Debug, Default)]
+pub(crate) struct MessagesBodyEntrance {
+    /// Cache-write metering the request asked for (R10).
+    cache_meter: Option<CacheMeter>,
+    /// The older top-level `output_format`, for `output_config.format`.
+    output_format: Option<serde_json::Value>,
+}
+
+impl MessagesBodyEntrance {
+    /// The message roles Kimi-K3.1-Pro's vendor API accepts.
+    const LIST_ROLES: [&str; 2] = ["user", "assistant"];
+    /// The one cache directive type.
+    const CACHE_TYPE_EPHEMERAL: &str = "ephemeral";
+    /// The cache lifetimes a directive may state.
+    const LIST_CACHE_TTLS: [&str; 2] = [CacheTtl::TTL_FIVE_MINUTES, CacheTtl::TTL_ONE_HOUR];
+    /// Key a body names when it states a cache directive.
+    const KEY_CACHE_CONTROL: &str = "cache_control";
+    /// Key of the current structured-output spelling inside `output_config`.
+    const KEY_FORMAT: &str = "format";
+
+    /// Check a Messages request body.
+    ///
+    /// # Errors
+    ///
+    /// The client-facing message of the first failed check. A body that does
+    /// not parse passes, for the typed parse to refuse with its own message.
+    pub(crate) fn check(body: &[u8]) -> Result<Self, String> {
+        #[derive(serde::Deserialize)]
+        struct Probe {
+            #[serde(default)]
+            messages: Vec<RoleProbe>,
+            #[serde(default)]
+            output_format: Option<serde_json::Value>,
+        }
+        #[derive(serde::Deserialize)]
+        struct RoleProbe {
+            #[serde(default)]
+            role: serde_json::Value,
+        }
+        let Ok(probe) = serde_json::from_slice::<Probe>(body) else {
+            return Ok(Self::default());
+        };
+        for (index, message) in probe.messages.iter().enumerate() {
+            if !message
+                .role
+                .as_str()
+                .is_some_and(|role| Self::LIST_ROLES.contains(&role))
+            {
+                return Err(format!(
+                    "messages.{index}.role: Input should be 'user' or 'assistant' (got {}); \
+                     put system instructions in the top-level 'system' field.",
+                    FrontQuote::repr(&message.role)
+                ));
+            }
+        }
+        let cache_meter = if Self::is_named(body, Self::KEY_CACHE_CONTROL)
+            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(body)
+        {
+            Self::check_cache_controls(&value)?;
+            CacheMeter::of_messages_request(&value)
+        } else {
+            None
+        };
+        Ok(Self {
+            cache_meter,
+            output_format: probe.output_format.filter(serde_json::Value::is_object),
+        })
+    }
+
+    /// Cache-write metering the request asked for (R10).
+    pub(crate) fn cache_meter(&self) -> Option<CacheMeter> {
+        self.cache_meter
+    }
+
+    /// Move the older top-level `output_format` to `output_config.format`,
+    /// unless that is already stated.
+    pub(crate) fn apply(self, request: &mut AnthropicCreateMessageRequest) {
+        let Some(output_format) = self.output_format else {
+            return;
+        };
+        let config = request
+            .output_config
+            .get_or_insert_with(|| serde_json::json!({}));
+        if !config.is_object() {
+            *config = serde_json::json!({});
+        }
+        if let serde_json::Value::Object(map) = config
+            && map
+                .get(Self::KEY_FORMAT)
+                .is_none_or(serde_json::Value::is_null)
+        {
+            map.insert(Self::KEY_FORMAT.to_string(), output_format);
+        }
+    }
+
+    fn check_cache_controls(body: &serde_json::Value) -> Result<(), String> {
+        for (location, control) in CacheMeter::cache_control_locations(body) {
+            if control.get("type").and_then(serde_json::Value::as_str)
+                != Some(Self::CACHE_TYPE_EPHEMERAL)
+            {
+                return Err(format!("{location}.type: Input should be 'ephemeral'."));
+            }
+            if control.get("ttl").is_some_and(|ttl| {
+                !ttl.as_str()
+                    .is_some_and(|ttl| Self::LIST_CACHE_TTLS.contains(&ttl))
+            }) {
+                return Err(format!("{location}.ttl: Input should be '5m' or '1h'."));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a body's text contains `key`, before any parse.
+    fn is_named(body: &[u8], key: &str) -> bool {
+        body.windows(key.len())
+            .any(|window| window == key.as_bytes())
+    }
 }
 
 /// Entrance checks Kimi-K3.1-Pro's vendor API makes on a Messages request
@@ -1994,6 +2144,88 @@ mod tests {
             .expect("chat request");
         effort.apply(&mut request);
         request.chat_template_args.unwrap_or_default()
+    }
+
+    /// Roles, cache directives and the older `output_format` are checked on
+    /// the body as sent (R13), with the replaced front's texts.
+    #[test]
+    fn messages_body_entrance_checks() {
+        let check = |body: serde_json::Value| {
+            MessagesBodyEntrance::check(body.to_string().as_bytes()).map(|_| ())
+        };
+        let user = serde_json::json!({"role": "user", "content": "hi"});
+        assert_eq!(check(serde_json::json!({"messages": [user]})), Ok(()));
+        for (role, shown) in [
+            (serde_json::json!("system"), "'system'"),
+            (serde_json::json!("tool"), "'tool'"),
+            (serde_json::Value::Null, "None"),
+        ] {
+            assert_eq!(
+                check(serde_json::json!({"messages": [user, {"role": role, "content": "x"}]})),
+                Err(format!(
+                    "messages.1.role: Input should be 'user' or 'assistant' (got {shown}); put \
+                     system instructions in the top-level 'system' field."
+                ))
+            );
+        }
+        let with_control = |control: serde_json::Value| {
+            serde_json::json!({"messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi", "cache_control": control}
+            ]}]})
+        };
+        assert_eq!(
+            check(with_control(
+                serde_json::json!({"type": "ephemeral", "ttl": "1h"})
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            check(with_control(serde_json::json!({"type": "persistent"}))),
+            Err("messages.0.content.0.cache_control.type: Input should be 'ephemeral'.".into())
+        );
+        assert_eq!(
+            check(with_control(
+                serde_json::json!({"type": "ephemeral", "ttl": "2h"})
+            )),
+            Err("messages.0.content.0.cache_control.ttl: Input should be '5m' or '1h'.".into())
+        );
+        assert_eq!(
+            check(serde_json::json!({"tools": [{"name": "t", "cache_control": null}]})),
+            Err("tools.0.cache_control.type: Input should be 'ephemeral'.".into())
+        );
+
+        let format = serde_json::json!({"type": "json_schema", "schema": {"type": "object"}});
+        for (output_config, expected) in [
+            (None, Some(format.clone())),
+            (
+                Some(serde_json::json!({"effort": "low"})),
+                Some(format.clone()),
+            ),
+            (
+                Some(serde_json::json!({"format": {"type": "json_schema", "schema": {}}})),
+                Some(serde_json::json!({"type": "json_schema", "schema": {}})),
+            ),
+        ] {
+            let mut body = serde_json::json!({
+                "model": "kimi-k3.1-pro",
+                "max_tokens": 16,
+                "messages": [user],
+                "output_format": format,
+            });
+            if let Some(output_config) = output_config {
+                body["output_config"] = output_config;
+            }
+            let entrance = MessagesBodyEntrance::check(body.to_string().as_bytes()).unwrap();
+            let mut request: AnthropicCreateMessageRequest = serde_json::from_value(body).unwrap();
+            entrance.apply(&mut request);
+            assert_eq!(
+                request
+                    .output_config
+                    .as_ref()
+                    .and_then(|config| config.get("format")),
+                expected.as_ref()
+            );
+        }
     }
 
     #[test]

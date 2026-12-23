@@ -1332,13 +1332,13 @@ async fn anthropic_handler_errors_record_classification_with_response() {
                 response,
                 reqwest::StatusCode::NOT_FOUND,
                 "not_found_error",
-                "Model 'missing-model' not found",
+                "The model 'missing-model' does not exist. Served model: harness-model.",
             )
             .await;
 
             for (fields, diagnostic) in [
                 (format!(r#""model":"{MODEL}","model":"{MODEL}","messages":[{{"role":"user","content":"ping"}}]"#), "duplicate field"),
-                (format!(r#""model":"{MODEL}","messages":[{{"role":"invalid","content":"ping"}}]"#), "messages[0].role"),
+                (format!(r#""model":"{MODEL}","messages":[{{"role":"invalid","content":"ping"}}]"#), "messages.0.role: Input should be 'user' or 'assistant' (got 'invalid')"),
                 (format!(r#""model":"{MODEL}","messages":[{{"role":"user","content":"ping"}}],"metadata":true"#), "metadata"),
                 (format!(r#""model":"{MODEL}","messages":[{{"role":"user","content":"ping"}}],"metadata":{{"extra":1e999}}"#), "metadata"),
             ] {
@@ -1860,6 +1860,14 @@ async fn tool_name_limit_is_shared_across_protocols() {
             if anthropic {
                 assert_anthropic_error(response, ExpectedError::Validation, "128 character limit")
                     .await;
+            } else if path == "/v1/responses" {
+                // Responses refuses with the vendor's name rule (R15).
+                assert_openai_error(
+                    response,
+                    ExpectedError::Validation,
+                    "(at most 128 characters)",
+                )
+                .await;
             } else {
                 assert_openai_error(response, ExpectedError::Validation, "128 character limit")
                     .await;

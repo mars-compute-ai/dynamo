@@ -569,6 +569,26 @@ def test_tool_call_ids_take_the_kimi_form(tokenizer, num_history_calls):
     assert match and int(match.group(1)) == num_history_calls
 
 
+def test_render_only_answers_with_the_prompt_without_a_worker(tokenizer):
+    request = chat(nvext={"extra_fields": ["prompt_token_ids"]})
+    list_ids = prompt_ids(tokenizer, copy.deepcopy(request))
+    context = FakeContext({SglangProcessor.RENDER_ONLY_METADATA_KEY: "tokenize"})
+    list_chunks, routed_engine = serve(tokenizer, request, "unused", context=context)
+    assert routed_engine.requests == []
+    assert len(list_chunks) == 1
+    assert list_chunks[0]["nvext"]["prompt_token_ids"] == list_ids
+    assert list_chunks[0]["usage"]["prompt_tokens"] == len(list_ids) - 3
+    assert list_chunks[0]["usage"]["completion_tokens"] == 0
+
+
+def test_render_only_count_states_no_ids_unless_asked(tokenizer):
+    context = FakeContext({SglangProcessor.RENDER_ONLY_METADATA_KEY: "count_tokens"})
+    list_chunks, routed_engine = serve(tokenizer, chat(), "unused", context=context)
+    assert routed_engine.requests == []
+    assert "nvext" not in list_chunks[0]
+    assert list_chunks[0]["usage"]["prompt_tokens"] == len(prompt_ids(tokenizer, chat())) - 3
+
+
 def test_usage_states_cached_and_written_tokens(tokenizer):
     list_chunks, _ = serve(
         tokenizer,

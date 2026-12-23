@@ -19,7 +19,7 @@ use axum::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{get, post},
+    routing::{any, get, post},
 };
 use base64::Engine as _;
 use bytes::Bytes;
@@ -62,6 +62,7 @@ use crate::preprocessor::{
     PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
     decode_base64_to_floats,
 };
+use crate::protocols::cache_meter::PromptCacheOptions;
 use crate::protocols::common::extensions::{
     AGENT_CONTEXT_CONTEXT_KEY, AgentContext, InputTrigger, NvExt as CommonNvExt,
     SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId, UPSTREAM_ELAPSED_CONTEXT_KEY,
@@ -143,6 +144,7 @@ use super::error::{
     BackendStatusAction, ClientErrorAction, SanitizedError, find_canonical_error_in_chain,
     http_action_for_error, overload_status_code,
 };
+use super::error_envelope::FrontQuote;
 
 pub(super) fn rl_router(
     drt: Arc<dynamo_runtime::DistributedRuntime>,
@@ -265,6 +267,9 @@ pub(crate) struct ErrorMessage {
     code: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<Box<serde_json::Value>>,
+    /// The request field the error blames, as OpenAI's `error.param`.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    param: Option<Box<ErrorParam>>,
     /// Typed context-length bounds for protocol re-rendering. Skipped on the
     /// wire: `details` already carries the same bounds, and re-parsing it here
     /// would silently fall back to the OpenAI wording if the shape ever drifts.
@@ -272,6 +277,21 @@ pub(crate) struct ErrorMessage {
     context_length: Option<ContextLengthDetails>,
     #[serde(skip)]
     metric_error_type: Option<ErrorType>,
+}
+
+/// The request field an error blames, OpenAI's `error.param`. Boxed in
+/// [`ErrorMessage`] so the error response stays small.
+#[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
+pub(crate) struct ErrorParam {
+    param: String,
+}
+
+impl ErrorParam {
+    fn boxed(param: &str) -> Box<Self> {
+        Box::new(Self {
+            param: param.to_string(),
+        })
+    }
 }
 
 impl ErrorMessage {
@@ -488,6 +508,7 @@ fn reject_media(refusal: Option<MediaRefusal>) -> Result<(), ErrorResponse> {
             details: None,
             context_length: None,
             metric_error_type: Some(ErrorType::UnsupportedModality),
+            param: None,
         }),
     ))
 }
@@ -619,16 +640,33 @@ fn find_queue_rejection_in_chain<'a>(
 impl ErrorMessage {
     /// Not Found Error
     pub fn model_not_found() -> ErrorResponse {
+        Self::model_not_found_with_message("Model not found".to_string())
+    }
+
+    /// 404 for a request naming a model this frontend does not serve: the
+    /// message names the served models and `param` blames `model` (R4).
+    pub fn unknown_model(manager: &crate::discovery::ModelManager, model: &str) -> ErrorResponse {
+        let (code, Json(mut body)) =
+            Self::model_not_found_with_message(manager.model_not_found_message(model));
+        body.param = Some(ErrorParam::boxed(Self::PARAM_MODEL));
+        (code, Json(body))
+    }
+
+    /// The request field an unknown model is blamed on.
+    const PARAM_MODEL: &str = "model";
+
+    fn model_not_found_with_message(message: String) -> ErrorResponse {
         let code = StatusCode::NOT_FOUND;
         record_local_failure(ErrorClass::NotFound);
         let error_type = map_error_code_to_error_type(code);
         (
             code,
             Json(ErrorMessage {
-                message: "Model not found".to_string(),
+                message,
                 error_type,
                 code: code.as_u16(),
                 details: None,
+                param: None,
                 context_length: None,
                 metric_error_type: None,
             }),
@@ -641,11 +679,17 @@ impl ErrorMessage {
     /// the readiness gate ([`check_model_serving_ready`]) catches up front — a
     /// registered model with no servable worker set (whichever role is missing).
     /// It returns the identical canonical 503 body so both code paths speak with
-    /// one voice to the client.
-    pub fn from_model_error(e: &crate::discovery::ModelManagerError) -> ErrorResponse {
+    /// one voice to the client. A model not found names the served ones.
+    pub fn from_model_error(
+        e: &crate::discovery::ModelManagerError,
+        manager: &crate::discovery::ModelManager,
+    ) -> ErrorResponse {
         match e {
             crate::discovery::ModelManagerError::ModelUnavailable(model) => {
                 Self::service_unavailable_with_body(model_not_ready_message(model))
+            }
+            crate::discovery::ModelManagerError::ModelNotFound(model) => {
+                Self::unknown_model(manager, model)
             }
             _ => Self::model_not_found(),
         }
@@ -672,6 +716,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Unavailable),
+                param: None,
             }),
         )
     }
@@ -694,6 +739,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Unavailable),
+                param: None,
             }),
         )
     }
@@ -717,6 +763,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Cancelled),
+                param: None,
             }),
         )
     }
@@ -735,8 +782,17 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: None,
+                param: None,
             }),
         )
+    }
+
+    /// Invalid request (400) that blames one request field, OpenAI's
+    /// `error.param`.
+    pub fn bad_request_for<T: Display>(msg: T, param: &str) -> ErrorResponse {
+        let (code, Json(mut body)) = Self::bad_request(msg);
+        body.param = Some(ErrorParam::boxed(param));
+        (code, Json(body))
     }
 
     /// Internal Service Error
@@ -760,6 +816,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Internal),
+                param: None,
             }),
         )
     }
@@ -788,6 +845,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Internal),
+                param: None,
             }),
         )
     }
@@ -837,6 +895,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type,
+                param: None,
             }),
         )
     }
@@ -878,6 +937,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: None,
+                param: None,
             }),
         )
     }
@@ -901,6 +961,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::NotImplemented),
+                param: None,
             }),
         )
     }
@@ -918,6 +979,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: None,
+                param: None,
             }),
         )
     }
@@ -983,6 +1045,7 @@ impl ErrorMessage {
                     .public_details()
                     .and_then(ContextLengthDetails::from_public_details),
                 metric_error_type: Some(metric_error_type_for_class(error.class())),
+                param: None,
             }),
         ))
     }
@@ -1004,6 +1067,7 @@ impl ErrorMessage {
                     details: serde_json::to_value(rejection).ok().map(Box::new),
                     context_length: None,
                     metric_error_type: None,
+                    param: None,
                 }),
             );
         }
@@ -1020,6 +1084,7 @@ impl ErrorMessage {
                     details: None,
                     context_length: None,
                     metric_error_type: Some(ErrorType::Cancelled),
+                    param: None,
                 }),
             );
         }
@@ -1101,6 +1166,7 @@ impl ErrorMessage {
                     details: None,
                     context_length: None,
                     metric_error_type: None,
+                    param: None,
                 }),
             ),
         }
@@ -1156,6 +1222,7 @@ impl From<HttpError> for ErrorMessage {
             ),
             code: err.code,
             details: None,
+            param: None,
             context_length: None,
             metric_error_type: None,
         }
@@ -1192,6 +1259,7 @@ pub async fn smart_json_error_middleware(request: Request<Body>, next: Next) -> 
                 details: None,
                 context_length: None,
                 metric_error_type: None,
+                param: None,
             }),
         )
             .into_response()
@@ -1532,7 +1600,7 @@ async fn completions_single(
         .manager()
         .get_completions_engine_with_parsing(&model)
         .map_err(|e| {
-            let err_response = ErrorMessage::from_model_error(&e);
+            let err_response = ErrorMessage::from_model_error(&e, state.manager());
             inflight_guard.mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;
@@ -1844,7 +1912,7 @@ async fn completions_batch(
         .manager()
         .get_completions_engine_with_parsing(&model)
         .map_err(|e| {
-            let err_response = ErrorMessage::from_model_error(&e);
+            let err_response = ErrorMessage::from_model_error(&e, state.manager());
             inflight_guard.mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;
@@ -2139,7 +2207,7 @@ async fn embeddings(
 
     // todo - error handling should be more robust
     let engine = state.manager().get_embeddings_engine(model).map_err(|e| {
-        let err_response = ErrorMessage::from_model_error(&e);
+        let err_response = ErrorMessage::from_model_error(&e, state.manager());
         inflight.mark_error(extract_error_type_from_response(&err_response));
         err_response
     })?;
@@ -2283,7 +2351,7 @@ async fn classify(
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
     let engine = state.manager().get_classify_engine(model).map_err(|e| {
-        let err_response = ErrorMessage::from_model_error(&e);
+        let err_response = ErrorMessage::from_model_error(&e, state.manager());
         inflight.mark_error(extract_error_type_from_response(&err_response));
         err_response
     })?;
@@ -2372,7 +2440,7 @@ async fn rerank(
 
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
     let engine = state.manager().get_rerank_engine(model).map_err(|error| {
-        let response = ErrorMessage::from_model_error(&error);
+        let response = ErrorMessage::from_model_error(&error, state.manager());
         inflight.mark_error(extract_error_type_from_response(&response));
         response
     })?;
@@ -2649,7 +2717,7 @@ async fn pooling(
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
     let engine = state.manager().get_pooling_engine(model).map_err(|e| {
-        let err_response = ErrorMessage::from_model_error(&e);
+        let err_response = ErrorMessage::from_model_error(&e, state.manager());
         inflight.mark_error(extract_error_type_from_response(&err_response));
         err_response
     })?;
@@ -3666,6 +3734,7 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
                     details: None,
                     context_length: None,
                     metric_error_type: None,
+                    param: None,
                 }),
             )
         }
@@ -4421,7 +4490,7 @@ async fn chat_completions(
             .get_chat_completions_engine_with_parsing(&model)
             .map(Some)
     }
-    .map_err(|e| ErrorMessage::from_model_error(&e))
+    .map_err(|e| ErrorMessage::from_model_error(&e, state.manager()))
     .and_then(|selected| {
         selected.ok_or_else(|| {
             ErrorMessage::from_anyhow(
@@ -4992,6 +5061,7 @@ async fn handler_responses(
     body: Body,
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
+    ResponsesEntrance::check(&body)?;
     let mut request: NvCreateResponse = parse_json_request("responses", &body)?;
     // `top_p: 0` asks for greedy sampling, which samplers take as the
     // smallest positive nucleus (R15).
@@ -5046,6 +5116,9 @@ async fn handler_responses(
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
     attach_derived_session_affinity(&mut request, SessionApi::Responses, &body);
     RequestProtocol::Responses.mark(&mut request);
+    if let Some(options) = PromptCacheOptions::from_body(&body) {
+        request.insert(PromptCacheOptions::CONTEXT_KEY, options);
+    }
     if let Some(captured) = crate::request_trace::payload::capture_http_headers(&headers) {
         request.insert(
             crate::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,
@@ -5186,6 +5259,10 @@ async fn responses(
             .map(|tools| tools.iter().map(|tool| tool.inner.clone()).collect()),
         template_tools: request.inner.tools.clone(),
         loaded_tools,
+        prompt_cache_options: request
+            .get::<PromptCacheOptions>(PromptCacheOptions::CONTEXT_KEY)
+            .ok()
+            .map(|options| options.as_ref().clone()),
         tool_choice: request.inner.tool_choice.clone(),
         instructions: request.inner.instructions.clone(),
         reasoning: request.inner.reasoning.clone(),
@@ -5271,7 +5348,7 @@ async fn responses(
         .manager()
         .get_chat_completions_engine_with_parsing(&model)
         .map_err(|e| {
-            let err_response = ErrorMessage::from_model_error(&e);
+            let err_response = ErrorMessage::from_model_error(&e, state.manager());
             inflight_guard.mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;
@@ -5531,6 +5608,124 @@ async fn responses(
     }
 }
 
+/// Entrance checks Kimi-K3.1-Pro's vendor API makes on a Responses request
+/// as sent, before it is parsed (R15), answered 400 with the field blamed.
+pub(crate) struct ResponsesEntrance;
+
+impl ResponsesEntrance {
+    /// Tool types whose name is checked.
+    const LIST_NAMED_TOOL_TYPES: [&str; 2] = ["function", "custom"];
+    /// Input item types that call a tool by name.
+    const LIST_CALL_ITEM_TYPES: [&str; 2] = ["function_call", "custom_tool_call"];
+    /// The input item type whose arguments must be a string.
+    const ITEM_TYPE_FUNCTION_CALL: &str = "function_call";
+    /// Longest tool name.
+    const LENGTH_TOOL_NAME_MAX: usize = 128;
+    /// Texts a body names when a check may apply; others are not parsed.
+    const LIST_TRIGGERS: [&str; 2] = ["\"tools\"", "_call\""];
+    /// The field a stored-response path is blamed on.
+    const PARAM_RESPONSE_ID: &str = "response_id";
+
+    /// Check a Responses request body.
+    ///
+    /// # Errors
+    ///
+    /// A 400 naming the first failed check. A body that does not parse
+    /// passes, for the typed parse to refuse with its own message.
+    pub(crate) fn check(body: &[u8]) -> Result<(), ErrorResponse> {
+        let is_named = Self::LIST_TRIGGERS.iter().any(|trigger| {
+            body.windows(trigger.len())
+                .any(|window| window == trigger.as_bytes())
+        });
+        if !is_named {
+            return Ok(());
+        }
+        let Ok(serde_json::Value::Object(request)) = serde_json::from_slice(body) else {
+            return Ok(());
+        };
+        let list_empty = Vec::new();
+        let as_list = |key: &str| {
+            request
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .unwrap_or(&list_empty)
+        };
+        for (index, tool) in as_list("tools").iter().enumerate() {
+            let is_named_tool = tool
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|tool_type| Self::LIST_NAMED_TOOL_TYPES.contains(&tool_type));
+            if let Some(name) = tool.get("name").filter(|_| is_named_tool)
+                && !name.as_str().is_some_and(Self::is_tool_name)
+            {
+                return Err(ErrorMessage::bad_request_for(
+                    format!(
+                        "'tools[{index}].name' must start with a letter and contain only \
+                         letters, digits, '_' or '-' (at most 128 characters), got {}.",
+                        FrontQuote::repr(name)
+                    ),
+                    &format!("tools[{index}].name"),
+                ));
+            }
+        }
+        for (index, item) in as_list("input").iter().enumerate() {
+            let Some(item_type) = item
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .filter(|item_type| Self::LIST_CALL_ITEM_TYPES.contains(item_type))
+            else {
+                continue;
+            };
+            let name = item.get("name");
+            if name
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                let ending = name.map_or_else(
+                    || ".".to_string(),
+                    |name| format!(", got {}.", FrontQuote::repr(name)),
+                );
+                return Err(ErrorMessage::bad_request_for(
+                    format!(
+                        "'input[{index}].name' is required for a {item_type} item and must be \
+                         a non-empty string{ending}"
+                    ),
+                    &format!("input[{index}].name"),
+                ));
+            }
+            if item_type == Self::ITEM_TYPE_FUNCTION_CALL
+                && let Some(arguments) = item
+                    .get("arguments")
+                    .filter(|arguments| !arguments.is_null() && !arguments.is_string())
+            {
+                return Err(ErrorMessage::bad_request_for(
+                    format!(
+                        "'input[{index}].arguments' must be a JSON-encoded string, got {}.",
+                        FrontQuote::type_name(arguments)
+                    ),
+                    &format!("input[{index}].arguments"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Any request for a stored response: this service stores none.
+    async fn handler_stored_response() -> ErrorResponse {
+        ErrorMessage::bad_request_for(STATELESS_RESPONSES_MESSAGE, Self::PARAM_RESPONSE_ID)
+    }
+
+    /// Whether a tool name matches `^[A-Za-z][A-Za-z0-9_-]{0,127}$`.
+    fn is_tool_name(name: &str) -> bool {
+        let mut chars = name.chars();
+        name.len() <= Self::LENGTH_TOOL_NAME_MAX
+            && chars
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+}
+
 /// Checks for unsupported fields in the request.
 /// Returns Some(response) if unsupported fields are present.
 pub fn validate_response_unsupported_fields(
@@ -5558,13 +5753,16 @@ pub fn validate_response_unsupported_fields(
             VALIDATION_PREFIX.to_string() + "`background: true` is not supported.",
         ));
     }
-    if inner.previous_response_id.is_some() || inner.conversation.is_some() {
-        return Some(ErrorMessage::from_http_error(
-            ErrorClass::InvalidRequest,
-            HttpError {
-                code: StatusCode::BAD_REQUEST.as_u16(),
-                message: STATELESS_RESPONSES_MESSAGE.to_string(),
-            },
+    if let Some(param) = [
+        ("previous_response_id", inner.previous_response_id.is_some()),
+        ("conversation", inner.conversation.is_some()),
+    ]
+    .into_iter()
+    .find_map(|(param, is_set)| is_set.then_some(param))
+    {
+        return Some(ErrorMessage::bad_request_for(
+            STATELESS_RESPONSES_MESSAGE,
+            param,
         ));
     }
     if inner.prompt.is_some() {
@@ -5644,6 +5842,7 @@ pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> ErrorRespo
             details: None,
             context_length: None,
             metric_error_type: None,
+            param: None,
         }),
     )
 }
@@ -6016,7 +6215,7 @@ async fn get_model_openai(
     }
 
     check_ready(&state)?;
-    Err(ErrorMessage::model_not_found())
+    Err(ErrorMessage::unknown_model(state.manager(), model_id))
 }
 
 /// `GET /v1/models/{model}` — the OpenAI retrieve-model object. Reports the
@@ -6118,9 +6317,14 @@ pub fn responses_router(
     let doc = RouteDoc::new(axum::http::Method::POST, &path);
     let doc = doc.with_openapi_kind(super::OpenApiRouteKind::Responses);
     let input_tokens_doc = RouteDoc::new(axum::http::Method::POST, &input_tokens_path);
+    let stored_path = format!("{}/{{*response_path}}", path.trim_end_matches('/'));
     let router = Router::new()
         .route(&path, post(handler_responses))
         .route(&input_tokens_path, post(handler_responses_input_tokens))
+        .route(
+            &stored_path,
+            any(ResponsesEntrance::handler_stored_response),
+        )
         .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state((state, template));
@@ -6173,10 +6377,10 @@ async fn images_with_request(
         state
             .manager()
             .get_images_engine(&model)
-            .map_err(|e| ErrorMessage::from_model_error(&e))?
+            .map_err(|e| ErrorMessage::from_model_error(&e, state.manager()))?
     } else {
         let selection = state.manager().select_image_edit_engine(&model, input_count)
-            .map_err(|e| ErrorMessage::from_model_error(&e))?
+            .map_err(|e| ErrorMessage::from_model_error(&e, state.manager()))?
             .ok_or_else(|| ErrorMessage::from_http_error(ErrorClass::InvalidRequest, HttpError {
                 code: StatusCode::BAD_REQUEST.as_u16(),
                 message: format!("No serving worker set supports {input_count} input images for this model"),
@@ -6335,7 +6539,7 @@ async fn videos(
     let engine = state
         .manager()
         .get_videos_engine(&model)
-        .map_err(|e| ErrorMessage::from_model_error(&e))?;
+        .map_err(|e| ErrorMessage::from_model_error(&e, state.manager()))?;
 
     // this will increment the inflight gauge for the model
     let mut inflight = state.metrics_clone().create_inflight_guard(
@@ -6465,7 +6669,7 @@ async fn video_stream(
     let engine = state
         .manager()
         .get_videos_engine(&model)
-        .map_err(|e| ErrorMessage::from_model_error(&e))?;
+        .map_err(|e| ErrorMessage::from_model_error(&e, state.manager()))?;
 
     let mut inflight = state.metrics_clone().create_inflight_guard(
         &metric_model,
@@ -6758,7 +6962,7 @@ async fn audio_speech(
     let engine = state
         .manager()
         .get_audios_engine(&model)
-        .map_err(|e| ErrorMessage::from_model_error(&e))?;
+        .map_err(|e| ErrorMessage::from_model_error(&e, state.manager()))?;
 
     let mut inflight = state.metrics_clone().create_inflight_guard(
         &metric_model,
@@ -7002,7 +7206,7 @@ pub fn audios_router(
 mod tests {
 
     use super::*;
-    use crate::discovery::ModelManagerError;
+    use crate::discovery::{ModelManager, ModelManagerError};
     use crate::protocols::common::extensions::NvExt;
     use crate::protocols::common::{SamplingOptionsProvider, StopConditionsProvider};
     use crate::protocols::openai::chat_completions::NvCreateChatCompletionRequest;
@@ -7937,6 +8141,7 @@ mod tests {
             details: None,
             context_length: None,
             metric_error_type: None,
+            param: None,
         })
         .unwrap();
 
@@ -8651,6 +8856,7 @@ mod tests {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Overload),
+                param: None,
             }),
         );
 
@@ -11358,8 +11564,10 @@ mod tests {
 
     #[test]
     fn test_extract_error_type_from_response_unavailable() {
-        let response =
-            ErrorMessage::from_model_error(&ModelManagerError::ModelUnavailable("x".to_string()));
+        let response = ErrorMessage::from_model_error(
+            &ModelManagerError::ModelUnavailable("x".to_string()),
+            &ModelManager::new(),
+        );
         assert_eq!(
             extract_error_type_from_response(&response),
             ErrorType::Unavailable
@@ -11370,13 +11578,13 @@ mod tests {
     fn test_from_model_error_maps_correctly() {
         let not_found = ModelManagerError::ModelNotFound("x".to_string());
         assert_eq!(
-            ErrorMessage::from_model_error(&not_found).0,
+            ErrorMessage::from_model_error(&not_found, &ModelManager::new()).0,
             StatusCode::NOT_FOUND
         );
 
         let unavailable = ModelManagerError::ModelUnavailable("x".to_string());
         assert_eq!(
-            ErrorMessage::from_model_error(&unavailable).0,
+            ErrorMessage::from_model_error(&unavailable, &ModelManager::new()).0,
             StatusCode::SERVICE_UNAVAILABLE
         );
     }
@@ -11412,9 +11620,10 @@ mod tests {
     /// role (prefill vs decode) is the missing one.
     #[test]
     fn test_unavailable_paths_share_one_message() {
-        let backstop = ErrorMessage::from_model_error(&ModelManagerError::ModelUnavailable(
-            "my-model".to_string(),
-        ));
+        let backstop = ErrorMessage::from_model_error(
+            &ModelManagerError::ModelUnavailable("my-model".to_string()),
+            &ModelManager::new(),
+        );
         assert_eq!(backstop.0, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(backstop.1.message, model_not_ready_message("my-model"));
 

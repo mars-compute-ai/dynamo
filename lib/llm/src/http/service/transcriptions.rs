@@ -289,7 +289,7 @@ async fn dispatch_audio_transcription(
         .manager()
         .get_transcriptions_engine(&model)
         .map_err(|error| {
-            let response = ErrorMessage::from_model_error(&error);
+            let response = ErrorMessage::from_model_error(&error, state.manager());
             inflight.mark_error(extract_error_type_from_response(&response));
             response
         })?;

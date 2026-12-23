@@ -19,6 +19,7 @@ use super::types::{
     AnthropicResponseContentBlock, AnthropicStopReason, AnthropicStreamEvent, AnthropicUsage,
     anthropic_stop_fields, backend_id_occurrence, completion_usage_to_anthropic, tool_use_id,
 };
+use crate::protocols::cache_meter::CacheMeter;
 use crate::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use crate::protocols::unified::AnthropicContext;
 
@@ -47,6 +48,14 @@ pub struct AnthropicStreamConverter {
     saw_backend_usage: bool,
     // Highest usage stamped on the wire; no later event carries less.
     published: AnthropicUsage,
+    // Whether token deltas carry the running usage (Dynamo's live accounting).
+    // Off, a `ping` still publishes the usage of tokens no delta shows yet.
+    is_delta_usage: bool,
+    // Cache-write metering of the final usage, when the request asked for caching.
+    cache_meter: Option<CacheMeter>,
+    // Whether the first chunk, the end or an error emits message_start.
+    is_start_deferred: bool,
+    is_start_emitted: bool,
     // Tool call tracking
     tool_call_states: Vec<ToolCallState>,
     // The chat completion id, from the first chunk; `tool_use` ids derive from it.
@@ -113,12 +122,17 @@ impl AnthropicStreamConverter {
             text_block_index: 0,
             usage: AnthropicUsage {
                 input_tokens: estimated_input_tokens,
-                // Keep the field present when the backend does not report usage.
+                // Keep the fields present when the backend does not report usage.
                 cache_creation_input_tokens: Some(0),
+                cache_read_input_tokens: Some(0),
                 ..Default::default()
             },
             saw_backend_usage: false,
             published: AnthropicUsage::default(),
+            is_delta_usage: true,
+            cache_meter: None,
+            is_start_deferred: false,
+            is_start_emitted: false,
             tool_call_states: Vec::new(),
             chat_id: String::new(),
             pending_text: Vec::new(),
@@ -142,6 +156,27 @@ impl AnthropicStreamConverter {
         let mut converter = Self::new(model, estimated_input_tokens);
         converter.api_context = Some(context);
         converter
+    }
+
+    /// Leave `usage` off token deltas, as Anthropic streams them. Usage of a
+    /// held tool call, which no delta shows, still goes out on a `ping`.
+    pub fn without_delta_usage(mut self) -> Self {
+        self.is_delta_usage = false;
+        self
+    }
+
+    /// Emit `message_start` with the stream's first chunk, end or error
+    /// instead of up front, so it states the engine's prompt count when the
+    /// first chunk reports usage rather than the frontend estimate.
+    pub fn with_deferred_start(mut self) -> Self {
+        self.is_start_deferred = true;
+        self
+    }
+
+    /// Meter cache writes in the final `message_delta` usage (R10).
+    pub fn with_cache_meter(mut self, cache_meter: Option<CacheMeter>) -> Self {
+        self.cache_meter = cache_meter;
+        self
     }
 
     /// Accumulate one streamed tool-call chunk into per-index state.
@@ -482,6 +517,11 @@ impl AnthropicStreamConverter {
         if carries_usage(event) && usage.output_tokens > self.published.output_tokens {
             self.published = usage.clone();
         }
+        // Without delta usage, a delta still shows its tokens to the client,
+        // so it counts as published and no `ping` repeats them.
+        if !self.is_delta_usage && matches!(event, AnthropicStreamEvent::ContentBlockDelta { .. }) {
+            return make_sse_event(event_type, event);
+        }
         let usage = if usage.output_tokens < self.published.output_tokens {
             &self.published
         } else {
@@ -500,8 +540,12 @@ impl AnthropicStreamConverter {
         events
     }
 
-    /// Append the initial `message_start` event.
+    /// Append the initial `message_start` event, once per stream.
     pub fn append_start_events(&mut self, events: &mut Vec<Result<Event, anyhow::Error>>) {
+        if self.is_start_emitted {
+            return;
+        }
+        self.is_start_emitted = true;
         // TODO: When AnthropicMessageResponse gains a `service_tier` field,
         // populate it from `self.api_context` (if the original request specified one).
         let message = AnthropicMessageResponse {
@@ -517,6 +561,28 @@ impl AnthropicStreamConverter {
 
         let event = AnthropicStreamEvent::MessageStart { message };
         events.push(make_sse_event("message_start", &event));
+    }
+
+    fn make_message_delta_event(
+        &self,
+        message_delta: &AnthropicStreamEvent,
+    ) -> Result<Event, anyhow::Error> {
+        let Some(cache_meter) = self.cache_meter else {
+            return make_sse_event("message_delta", message_delta);
+        };
+        let mut value = serde_json::to_value(message_delta)?;
+        if let Some(serde_json::Value::Object(usage)) = value.get_mut("usage") {
+            cache_meter.meter_messages_usage(usage);
+        }
+        Ok(Event::default()
+            .event("message_delta")
+            .data(serde_json::to_string(&value)?))
+    }
+
+    fn append_deferred_start(&mut self, events: &mut Vec<Result<Event, anyhow::Error>>) {
+        if self.is_start_deferred {
+            self.append_start_events(events);
+        }
     }
 
     /// Process a single chat completion stream chunk and return zero or more SSE events.
@@ -545,6 +611,7 @@ impl AnthropicStreamConverter {
         if let Some(usage) = &chunk.inner.usage {
             self.record_usage(usage);
         }
+        self.append_deferred_start(events);
 
         // Fallback output-token accounting for backends that never populate
         // per-chunk `usage` (e.g. the `ModelInput::Text` / PushRouter path).
@@ -776,6 +843,7 @@ impl AnthropicStreamConverter {
 
     /// Append the final events when the stream ends.
     pub fn append_end_events(&mut self, events: &mut Vec<Result<Event, anyhow::Error>>) {
+        self.append_deferred_start(events);
         // Close thinking block if started and not already closed mid-stream
         if self.thinking_block_started && !self.thinking_block_closed {
             self.thinking_block_closed = true;
@@ -812,7 +880,7 @@ impl AnthropicStreamConverter {
             },
             usage: self.usage.clone(),
         };
-        events.push(make_sse_event("message_delta", &message_delta));
+        events.push(self.make_message_delta_event(&message_delta));
 
         // Emit message_stop
         let message_stop = AnthropicStreamEvent::MessageStop {};
@@ -843,6 +911,7 @@ impl AnthropicStreamConverter {
         events: &mut Vec<Result<Event, anyhow::Error>>,
         error: AnthropicErrorBody,
     ) {
+        self.append_deferred_start(events);
         // `error` carries no usage and no delta follows it, so publish the
         // tokens the one-token tolerance held back.
         self.append_usage_ping(events, 0);
@@ -1318,6 +1387,100 @@ mod tests {
             .into_iter()
             .filter(|value| value["type"] != "ping")
             .collect()
+    }
+
+    /// The engine's prompt count opens the stream, and token deltas carry no
+    /// usage, as Anthropic streams it.
+    #[tokio::test]
+    async fn deferred_start_states_the_engine_prompt_without_delta_usage() {
+        let mut conv = AnthropicStreamConverter::new("test-model".into(), 2)
+            .with_deferred_start()
+            .without_delta_usage();
+        assert!(conv.emit_start_events().len() == 1);
+        let mut conv = AnthropicStreamConverter::new("test-model".into(), 2)
+            .with_deferred_start()
+            .without_delta_usage();
+        let mut chunk = text_chunk("Hello");
+        chunk.inner.usage = usage_chunk(50, Some(8), 1).inner.usage;
+        let mut events = Vec::new();
+        conv.append_chunk_events(&chunk, &mut events);
+        conv.append_chunk_events(&text_chunk(" world"), &mut events);
+        conv.append_end_events(&mut events);
+        let list_values = sse_values(events).await;
+        assert_eq!(list_values[0]["type"], "message_start");
+        assert_eq!(list_values[0]["message"]["usage"]["input_tokens"], 42);
+        assert_eq!(
+            list_values[0]["message"]["usage"]["cache_read_input_tokens"],
+            8
+        );
+        let list_deltas: Vec<_> = list_values
+            .iter()
+            .filter(|value| value["type"] == "content_block_delta")
+            .collect();
+        assert_eq!(list_deltas.len(), 2);
+        assert!(list_deltas.iter().all(|value| value.get("usage").is_none()));
+        assert!(
+            list_values.iter().all(|value| value["type"] != "ping"),
+            "deltas show their tokens, so no ping repeats them"
+        );
+        assert_eq!(
+            list_values
+                .iter()
+                .filter(|value| value["type"] == "message_start")
+                .count(),
+            1
+        );
+        let message_delta = list_values
+            .iter()
+            .find(|value| value["type"] == "message_delta")
+            .unwrap();
+        assert_eq!(message_delta["usage"]["input_tokens"], 42);
+    }
+
+    /// A request that asked for caching sees its cache writes metered on the
+    /// final usage (R10); the reads are stated even when zero.
+    #[tokio::test]
+    async fn message_delta_meters_cache_writes_when_asked() {
+        use crate::protocols::cache_meter::CacheTtl;
+
+        for (cache_meter, expected_write, expected_by_ttl) in [
+            (None, serde_json::json!(0), serde_json::Value::Null),
+            (
+                Some(CacheMeter::new(CacheTtl::OneHour)),
+                serde_json::json!(256),
+                serde_json::json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 256}),
+            ),
+        ] {
+            let mut conv =
+                AnthropicStreamConverter::new("test-model".into(), 2).with_cache_meter(cache_meter);
+            let mut events = Vec::new();
+            conv.append_chunk_events(&usage_chunk(300, None, 1), &mut events);
+            conv.append_end_events(&mut events);
+            let list_values = sse_values(events).await;
+            let message_delta = list_values
+                .iter()
+                .find(|value| value["type"] == "message_delta")
+                .unwrap();
+            assert_eq!(message_delta["usage"]["input_tokens"], 300);
+            assert_eq!(message_delta["usage"]["cache_read_input_tokens"], 0);
+            assert_eq!(
+                message_delta["usage"]["cache_creation_input_tokens"],
+                expected_write
+            );
+            assert_eq!(message_delta["usage"]["cache_creation"], expected_by_ttl);
+        }
+    }
+
+    /// A stream that ends before any chunk still opens with message_start.
+    #[tokio::test]
+    async fn deferred_start_opens_an_empty_or_failed_stream() {
+        let mut conv = AnthropicStreamConverter::new("test-model".into(), 2).with_deferred_start();
+        let mut events = Vec::new();
+        conv.append_error_events(&mut events);
+        let list_values = sse_values(events).await;
+        assert_eq!(list_values[0]["type"], "message_start");
+        assert_eq!(list_values[0]["message"]["usage"]["input_tokens"], 2);
+        assert_eq!(list_values.last().unwrap()["type"], "error");
     }
 
     #[rstest::rstest]
@@ -2246,15 +2409,16 @@ mod tests {
         }
     }
 
-    /// Streaming usage reports cache writes as `cache_creation_input_tokens` (zero when
-    /// absent), excluded from `input_tokens`; `total_tokens` stays prompt plus completion.
+    /// Streaming usage reports cache reads and writes as `cache_read_input_tokens` and
+    /// `cache_creation_input_tokens` (zero when absent, R10), excluded from `input_tokens`;
+    /// `total_tokens` stays prompt plus completion.
     #[tokio::test]
     async fn test_stream_usage_defaults_and_preserves_cache_write_tokens() {
         use dynamo_protocols::types::PromptTokensDetails;
 
         // (details, input_tokens, cache_read_input_tokens, cache_creation_input_tokens)
         for (prompt_tokens_details, expected_input, expected_read, expected_write) in [
-            (None, 13, None, 0),
+            (None, 13, Some(0), 0),
             (
                 Some(PromptTokensDetails {
                     cached_tokens: Some(3),
@@ -2948,7 +3112,8 @@ mod tests {
             sse_values(std::mem::take(&mut events)).await,
             vec![
                 serde_json::json!({"type": "ping", "usage": {"input_tokens": 10,
-                "output_tokens": 2, "cache_creation_input_tokens": 0, "total_tokens": 12}})
+                "output_tokens": 2, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+                "total_tokens": 12}})
             ],
             "one ping, not repeated while usage is unchanged"
         );
