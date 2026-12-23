@@ -39,6 +39,7 @@ mod gateway_auth;
 mod poison_guard;
 mod provider_headers;
 mod request_admission;
+mod tokenize;
 
 pub mod health;
 mod keep_alive;

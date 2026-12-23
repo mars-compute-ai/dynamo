@@ -71,7 +71,10 @@ use super::error::{
     ClientErrorAction, Protocol, SanitizedError, anthropic_context_length_message,
     find_canonical_error_in_chain, http_action_for_error, invalid_argument, public_message_for,
 };
-use super::metadata::{RequestProtocol, attach_x_request_id, extract_metadata_from_http};
+use super::error_envelope::FrontQuote;
+use super::metadata::{
+    RenderOnly, RequestProtocol, attach_x_request_id, extract_metadata_from_http,
+};
 use super::openai::{get_body_limit, get_or_create_request_id, warn_nvext_disabled};
 
 mod validation;
@@ -1131,9 +1134,8 @@ async fn handler_count_tokens(
 /// A count_tokens request answered by the chat engine: the prompt rendered and
 /// billed exactly as a one-token Messages request with the same input would be,
 /// as SGLang's own count did. The engine sees the request-context metadata
-/// [`EngineTokenCount::METADATA_RENDER_ONLY`], which lets a chat processor that
-/// knows it answer with the usage alone; one that does not runs the one-token
-/// request.
+/// [`RenderOnly::CountTokens`], which lets a chat processor that knows it
+/// answer with the usage alone; one that does not runs the one-token request.
 pub(crate) struct EngineTokenCount {
     state: Arc<service_v2::State>,
     template: Option<RequestTemplate>,
@@ -1145,11 +1147,6 @@ pub(crate) struct EngineTokenCount {
 impl EngineTokenCount {
     /// Environment switch; any truthy value counts through the engine.
     pub(crate) const ENV_ENABLE: &str = "DYN_HTTP_COUNT_TOKENS_BY_ENGINE";
-    /// Request-context metadata key that asks the chat processor to render the
-    /// prompt and answer with its usage, without generating.
-    pub(crate) const METADATA_RENDER_ONLY: &str = "dynamo.render_only";
-    /// Value of [`Self::METADATA_RENDER_ONLY`] for a token count.
-    pub(crate) const RENDER_ONLY_COUNT_TOKENS: &str = "count_tokens";
     /// Output cap of the request the count is made from.
     const MAX_TOKENS: u32 = 1;
 
@@ -1177,7 +1174,7 @@ impl EngineTokenCount {
             Context::with_id_and_metadata(message_request, self.request_id.clone(), metadata);
         attach_x_request_id(&mut request, &self.headers);
         RequestProtocol::Messages.mark(&mut request);
-        request.insert_metadata(Self::METADATA_RENDER_ONLY, Self::RENDER_ONLY_COUNT_TOKENS);
+        RenderOnly::CountTokens.mark(&mut request);
         let metric_model = self
             .state
             .manager()

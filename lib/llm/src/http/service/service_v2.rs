@@ -2135,6 +2135,10 @@ impl HttpServiceConfigBuilder {
             request_template.clone(),
             var(HTTP_SVC_RESPONSES_PATH_ENV).ok(),
         );
+        let (tokenize_docs, tokenize_route) =
+            super::tokenize::TokenizeService::router(state.clone());
+        let chat_docs = chat_docs.into_iter().chain(tokenize_docs).collect();
+        let chat_route = chat_route.merge(tokenize_route);
         let mut endpoint_routes = HashMap::new();
         endpoint_routes.insert(EndpointType::Chat, (chat_docs, chat_route));
         endpoint_routes.insert(EndpointType::Completion, (cmpl_docs, cmpl_route));

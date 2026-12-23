@@ -187,7 +187,42 @@ impl RequestProtocol {
     }
 
     /// Name this protocol in the request's metadata, replacing any value a
-    /// client sent through metadata headers.
+    /// client sent through metadata headers, and drop a render-only marker a
+    /// client sent: only the frontend asks for a prompt without an answer.
+    pub(crate) fn mark<T: Send + Sync + 'static>(self, request: &mut Context<T>) {
+        request.insert_metadata(Self::METADATA_KEY, self.as_str());
+        request.metadata_mut().remove(RenderOnly::METADATA_KEY);
+    }
+}
+
+/// Why the frontend asks the chat engine for a rendered prompt without an answer.
+///
+/// The engine sees the request-context metadata [`RenderOnly::METADATA_KEY`];
+/// a chat processor that knows it renders the prompt and answers with one
+/// chunk stating the prompt's usage and, when `nvext.extra_fields` asks for
+/// them, its token ids. One that does not runs the request as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenderOnly {
+    /// `/v1/messages/count_tokens`.
+    CountTokens,
+    /// `/tokenize`.
+    Tokenize,
+}
+
+impl RenderOnly {
+    /// Request-context metadata key naming the purpose.
+    pub(crate) const METADATA_KEY: &str = "dynamo.render_only";
+
+    /// The metadata value naming this purpose.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::CountTokens => "count_tokens",
+            Self::Tokenize => "tokenize",
+        }
+    }
+
+    /// Ask for the rendered prompt only. Call after [`RequestProtocol::mark`],
+    /// which drops the marker.
     pub(crate) fn mark<T: Send + Sync + 'static>(self, request: &mut Context<T>) {
         request.insert_metadata(Self::METADATA_KEY, self.as_str());
     }
@@ -252,6 +287,28 @@ mod tests {
             Some("responses")
         );
         assert_eq!(RequestProtocol::Messages.as_str(), "messages");
+    }
+
+    #[test]
+    fn request_protocol_mark_drops_a_client_render_only_marker() {
+        let mut request = Context::with_id_and_metadata(
+            (),
+            "request".to_string(),
+            BTreeMap::from([(
+                RenderOnly::METADATA_KEY.to_string(),
+                RenderOnly::Tokenize.as_str().to_string(),
+            )]),
+        );
+        RequestProtocol::Chat.mark(&mut request);
+        assert!(!request.metadata().contains_key(RenderOnly::METADATA_KEY));
+        RenderOnly::CountTokens.mark(&mut request);
+        assert_eq!(
+            request
+                .metadata()
+                .get(RenderOnly::METADATA_KEY)
+                .map(String::as_str),
+            Some("count_tokens")
+        );
     }
 
     use super::*;
