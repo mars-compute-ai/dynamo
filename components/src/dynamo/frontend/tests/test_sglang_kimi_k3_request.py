@@ -725,6 +725,46 @@ def test_system_message_tools_satisfy_required_and_reach_the_grammar(tokenizer):
     prompt_ids(tokenizer, without_tools)
 
 
+def _prompt_text(tokenizer, request: dict) -> str:
+    """The rendered prompt of a request after the vendor API is applied to it."""
+    return tokenizer.decode(prompt_ids(tokenizer, request))
+
+
+def _weather_history(arguments: str) -> list[dict]:
+    """A turn whose assistant called get_weather with the given arguments string."""
+    return [
+        {"role": "user", "content": "weather?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_w",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": arguments},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_w", "content": "sunny"},
+        {"role": "user", "content": "go on"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "arguments, fragment",
+    [
+        ('{"precision":1e2,"threshold":1.50}', "1e2"),
+        ('{"options": { "unit" : "c" }}', '{ "unit" : "c" }'),
+        ("123", "123"),
+        ('{"location":"x"', '{"location":"x"'),
+    ],
+)
+def test_history_tool_call_arguments_render_as_sent(tokenizer, arguments, fragment):
+    request = chat(messages=_weather_history(arguments), tools=[_tool("get_weather")])
+    assert fragment in _prompt_text(tokenizer, request)
+
+
+
 def test_required_with_only_system_message_tools_uses_the_tool_envelope(tokenizer):
     request = chat(
         messages=[

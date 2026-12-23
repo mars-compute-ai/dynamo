@@ -299,7 +299,9 @@ def _with_system_message_tools(
     return (sglang_tools or []) + (convert_tools(list_declared) or [])
 
 
-def _materialize_messages(messages: list[Any]) -> list[dict[str, Any]]:
+def _materialize_messages(
+    messages: list[Any], *, parse_tool_call_arguments: bool = True
+) -> list[dict[str, Any]]:
     """Convert message objects to plain dicts for apply_chat_template.
 
     Returns deep-copied dicts so subsequent in-place normalization (e.g.
@@ -315,7 +317,8 @@ def _materialize_messages(messages: list[Any]) -> list[dict[str, Any]]:
             normalized.append(copy.deepcopy(msg))
         else:
             normalized.append(copy.deepcopy(dict(msg)))
-    _normalize_assistant_tool_call_arguments(normalized)
+    if parse_tool_call_arguments:
+        _normalize_assistant_tool_call_arguments(normalized)
     return normalized
 
 
@@ -827,7 +830,19 @@ def preprocess_chat_request(
         request = responses_tools_request(request, resolved_responses_template)
     request = _with_thinking_template_kwargs(request, default_thinking_mode)
     legacy_guidance = legacy_guided_decoding(request)
-    messages = _materialize_messages(request.get("messages", []))
+    if prompt_renderer is None:
+        prompt_renderer = build_prompt_renderer(
+            tokenizer,
+            tool_call_parser_name=tool_call_parser_name,
+            reasoning_parser_name=reasoning_parser_name,
+        )
+    prompt_renderer = resolve_prompt_renderer(prompt_renderer, request)
+    kimi_k3_bridge = isinstance(prompt_renderer, KimiK3PromptRenderer)
+    # K3's encoder reads history arguments as sent: a JSON object string keeps its
+    # literal values, and any other string renders as a raw block.
+    messages = _materialize_messages(
+        request.get("messages", []), parse_tool_call_arguments=not kimi_k3_bridge
+    )
     # Materialization copied caller-owned messages. Restore Responses phases by
     # assistant ordinal, including tool-only messages, before template rendering.
     recipients = responses_history_recipients(request.get("responses_history_phases"))
@@ -837,14 +852,6 @@ def preprocess_chat_request(
         if recipient := recipients.get(str(index)):
             message["recipient"] = recipient
 
-    if prompt_renderer is None:
-        prompt_renderer = build_prompt_renderer(
-            tokenizer,
-            tool_call_parser_name=tool_call_parser_name,
-            reasoning_parser_name=reasoning_parser_name,
-        )
-    prompt_renderer = resolve_prompt_renderer(prompt_renderer, request)
-    kimi_k3_bridge = isinstance(prompt_renderer, KimiK3PromptRenderer)
     if kimi_k3_bridge and _is_named_tool_choice(request.get("tool_choice")):
         # K3's encoder cannot express a named choice. Its Rust formatter disables
         # thinking and emits a typed ``tool-choice`` XTML system message; the
