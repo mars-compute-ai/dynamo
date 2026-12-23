@@ -150,3 +150,25 @@ def test_processor_refuses_before_preprocessing(tokenizer):
 
     with pytest.raises(InvalidArgument, match="'temperature' is fixed to 1.0"):
         asyncio.run(first_item())
+
+
+def test_sampling_defaults_fill_what_the_request_leaves_out():
+    request = chat()
+    KimiK3Request().adapt(request)
+    assert request["top_p"] == KimiK3Request.TOP_P_DEFAULT
+    assert request.get("temperature") is None
+    off = chat(chat_template_args=dict(THINKING_OFF_ARGS))
+    KimiK3Request().adapt(off)
+    assert off["temperature"] == KimiK3Request.THINKING_OFF_TEMPERATURE_DEFAULT
+
+
+def test_sampling_defaults_keep_stated_values():
+    request = chat(temperature=0.2, chat_template_args=dict(THINKING_OFF_ARGS))
+    KimiK3Request().adapt(request)
+    assert request["temperature"] == 0.2
+    messages = chat(temperature=0.7, top_p=0.5)
+    KimiK3Request().adapt(
+        messages,
+        protocol=KimiK3Request.PROTOCOL_MESSAGES,
+    )
+    assert (messages["temperature"], messages["top_p"]) == (0.7, 0.5)

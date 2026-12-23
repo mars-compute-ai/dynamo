@@ -36,6 +36,8 @@ class KimiK3Request:
     }
     THINKING_OFF_TEMPERATURE_MIN = 0
     THINKING_OFF_TEMPERATURE_MAX = 1
+    TOP_P_DEFAULT = 0.95
+    THINKING_OFF_TEMPERATURE_DEFAULT = 0.6
 
     def adapt(
         self,
@@ -54,6 +56,7 @@ class KimiK3Request:
         self.alias_effort(request)
         if protocol == self.PROTOCOL_CHAT:
             self.check_chat_sampling(request)
+        self.fill_sampling_defaults(request)
 
     @classmethod
     def protocol_of(cls, context: Any) -> str:  # noqa: ANN401 -- the runtime's request context
@@ -137,6 +140,20 @@ class KimiK3Request:
             raise InvalidArgument(
                 f"'temperature' must be in [0, 1] with thinking off, got {temperature!r}."
             )
+
+    @classmethod
+    def fill_sampling_defaults(cls, request: dict[str, Any]) -> None:
+        """Fill the vendor's sampling defaults where the request states none (A3).
+
+        top_p is 0.95, and with thinking off temperature is 0.6.
+
+        Args:
+            request: the chat request, changed in place
+        """
+        if request.get("top_p") is None:
+            request["top_p"] = cls.TOP_P_DEFAULT
+        if request.get("temperature") is None and cls.is_thinking_off(request):
+            request["temperature"] = cls.THINKING_OFF_TEMPERATURE_DEFAULT
 
     @staticmethod
     def _is_number(value: Any) -> bool:  # noqa: ANN401 -- any parsed JSON
