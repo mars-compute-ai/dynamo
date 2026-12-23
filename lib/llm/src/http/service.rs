@@ -28,6 +28,7 @@ mod server;
 mod transcriptions;
 mod write_timeout;
 
+mod busy_refusal;
 pub mod busy_threshold;
 pub mod disconnect;
 pub mod error;

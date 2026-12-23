@@ -20,6 +20,7 @@ use http_body::{Frame, SizeHint};
 
 use super::Metrics;
 use super::RouteDoc;
+use super::busy_refusal::BusyRefusal;
 use super::error_envelope::{ApiSurface, ErrorEnvelope};
 use super::frontend_extension::{
     FrontendExtensionContext, FrontendRouteExtension, FrontendRouteSet,
@@ -1826,6 +1827,12 @@ impl HttpServiceConfigBuilder {
         for (_, route_docs, route) in endpoint_routes {
             append_route_docs(&mut all_docs, &mut seen_route_docs, route_docs)?;
             inference_router = inference_router.merge(route);
+        }
+        if let Some(refusal) = BusyRefusal::from_env(api_surface.clone()) {
+            inference_router = inference_router.layer(axum::middleware::from_fn_with_state(
+                Arc::new(refusal),
+                BusyRefusal::middleware,
+            ));
         }
         if let Some(admission) = RequestAdmission::from_env(api_surface.clone())? {
             inference_router = inference_router.layer(axum::middleware::from_fn_with_state(
