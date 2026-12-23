@@ -48,7 +48,8 @@ use crate::protocols::anthropic::stream_converter::AnthropicStreamConverter;
 use crate::protocols::anthropic::types::{
     AnthropicContentBlock, AnthropicCountTokensRequest, AnthropicCountTokensResponse,
     AnthropicCreateMessageRequest, AnthropicErrorBody, AnthropicErrorResponse, AnthropicMessage,
-    AnthropicMessageContent, AnthropicTool, SystemContent, chat_completion_to_anthropic_response,
+    AnthropicMessageContent, AnthropicTool, AnthropicToolChoice, AnthropicToolChoiceMode,
+    SystemContent, chat_completion_to_anthropic_response,
 };
 use crate::protocols::common::extensions::{
     AGENT_CONTEXT_CONTEXT_KEY, SESSION_AFFINITY_CONTEXT_KEY, agent_context_from_headers,
@@ -673,6 +674,9 @@ async fn anthropic_messages(
         .as_ref()
         .is_some_and(|t| t.thinking_type == "disabled");
 
+    MessagesEntrance::check(&orig_request).map_err(|message| {
+        AnthropicHandlerError::validation(message).into_marked_response(&mut inflight_guard)
+    })?;
     let effort = MessagesEffort::of(&orig_request).map_err(|message| {
         AnthropicHandlerError::validation(message).into_marked_response(&mut inflight_guard)
     })?;
@@ -1230,7 +1234,6 @@ impl EngineTokenCount {
             "stream": false,
         });
         serde_json::from_value(value)
-            .map_err(|error| AnthropicHandlerError::validation(error.to_string()).into_response())
     }
 
     fn failure(error: &dyn std::fmt::Display) -> Response {
@@ -1517,6 +1520,106 @@ fn gate_anthropic_nvext(
 
     warn_nvext_disabled("anthropic_messages", discarded);
     Ok(())
+}
+
+/// Entrance checks Kimi-K3.1-Pro's vendor API makes on a Messages request
+/// before it is converted, answered 400 in the Anthropic shape.
+pub(crate) struct MessagesEntrance;
+
+impl MessagesEntrance {
+    /// Most stop sequences a request may state.
+    const MAX_STOP_SEQUENCES: usize = 5;
+    /// Longest stop sequence, in UTF-8 bytes.
+    const MAX_STOP_SEQUENCE_BYTES: usize = 32;
+    /// Longest tool name, in characters.
+    const MAX_TOOL_NAME_CHARS: usize = 128;
+    /// Tool types whose name and input schema are checked.
+    const LIST_CLIENT_TOOL_TYPES: [&str; 1] = ["custom"];
+
+    /// Check a Messages request.
+    ///
+    /// # Errors
+    ///
+    /// The client-facing message of the first failed check.
+    pub(crate) fn check(request: &AnthropicCreateMessageRequest) -> Result<(), String> {
+        Self::check_stop_sequences(request.stop_sequences.as_deref().unwrap_or_default())?;
+        for (index, tool) in request.tools.iter().flatten().enumerate() {
+            let is_client_tool = tool
+                .tool_type
+                .as_deref()
+                .is_none_or(|tool_type| Self::LIST_CLIENT_TOOL_TYPES.contains(&tool_type));
+            if !is_client_tool {
+                continue;
+            }
+            if !Self::is_tool_name(&tool.name) {
+                return Err(format!(
+                    "tools.{index}.name: must start with a letter and contain only letters, \
+                     digits, '_' or '-' (at most 128 characters), got '{}'.",
+                    tool.name
+                ));
+            }
+            let schema_type = tool
+                .input_schema
+                .as_ref()
+                .and_then(|schema| schema.get("type"))
+                .and_then(serde_json::Value::as_str);
+            if schema_type != Some("object") {
+                return Err(format!(
+                    "tools.{index}.input_schema.type: Input should be 'object'."
+                ));
+            }
+        }
+        let is_thinking_disabled = request
+            .thinking
+            .as_ref()
+            .is_some_and(|thinking| thinking.thinking_type == "disabled");
+        let is_tool_forced = match &request.tool_choice {
+            Some(AnthropicToolChoice::Simple(simple)) => matches!(
+                simple.choice_type,
+                AnthropicToolChoiceMode::Any | AnthropicToolChoiceMode::Tool
+            ),
+            Some(AnthropicToolChoice::Named(named)) => matches!(
+                named.choice_type,
+                AnthropicToolChoiceMode::Any | AnthropicToolChoiceMode::Tool
+            ),
+            None => false,
+        };
+        if is_tool_forced && !is_thinking_disabled {
+            return Err(
+                "Thinking may not be enabled when tool_choice forces tool use.".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    fn check_stop_sequences(list_stops: &[String]) -> Result<(), String> {
+        if list_stops.len() > Self::MAX_STOP_SEQUENCES {
+            return Err(format!(
+                "stop_sequences: at most 5 stop sequences are allowed, got {}.",
+                list_stops.len()
+            ));
+        }
+        if let Some(stop) = list_stops
+            .iter()
+            .find(|stop| stop.len() > Self::MAX_STOP_SEQUENCE_BYTES)
+        {
+            return Err(format!(
+                "stop_sequences: each stop sequence may be at most 32 UTF-8 bytes, got {}.",
+                stop.len()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a tool name matches `^[A-Za-z][A-Za-z0-9_-]{0,127}$`.
+    fn is_tool_name(name: &str) -> bool {
+        let mut chars = name.chars();
+        chars
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic())
+            && name.chars().count() <= Self::MAX_TOOL_NAME_CHARS
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
 }
 
 /// A Messages request's `output_config.effort`, carried to the chat request as
@@ -1884,6 +1987,67 @@ mod tests {
             .expect("chat request");
         effort.apply(&mut request);
         request.chat_template_args.unwrap_or_default()
+    }
+
+    #[test]
+    fn messages_entrance_checks() {
+        let check = |extra: serde_json::Value| {
+            let mut value = serde_json::json!({
+                "model": "kimi-k3.1-pro",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            });
+            if let (Some(map), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+                map.extend(extra.clone());
+            }
+            let request: AnthropicCreateMessageRequest =
+                serde_json::from_value(value).expect("messages request");
+            MessagesEntrance::check(&request)
+        };
+        let schema = serde_json::json!({"type": "object", "properties": {}});
+        assert_eq!(check(serde_json::json!({})), Ok(()));
+        assert_eq!(
+            check(serde_json::json!({"tools": [{"name": "get_weather", "input_schema": schema}]})),
+            Ok(())
+        );
+        assert_eq!(
+            check(serde_json::json!({"stop_sequences": ["a", "b", "c", "d", "e", "f"]})),
+            Err("stop_sequences: at most 5 stop sequences are allowed, got 6.".to_string())
+        );
+        assert_eq!(
+            check(serde_json::json!({"stop_sequences": ["x".repeat(33)]})),
+            Err(
+                "stop_sequences: each stop sequence may be at most 32 UTF-8 bytes, got 33."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            check(serde_json::json!({"tools": [{"name": "9lives", "input_schema": schema}]})),
+            Err(
+                "tools.0.name: must start with a letter and contain only letters, digits, '_' \
+                 or '-' (at most 128 characters), got '9lives'."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            check(serde_json::json!({"tools": [{"name": "f", "input_schema": {"type": "array"}}]})),
+            Err("tools.0.input_schema.type: Input should be 'object'.".to_string())
+        );
+        assert_eq!(
+            check(serde_json::json!({
+                "tools": [{"name": "f", "input_schema": schema}],
+                "tool_choice": {"type": "any"},
+            })),
+            Err("Thinking may not be enabled when tool_choice forces tool use.".to_string())
+        );
+        assert_eq!(
+            check(serde_json::json!({
+                "tools": [{"name": "f", "input_schema": schema}],
+                "tool_choice": {"type": "tool", "name": "f"},
+                "thinking": {"type": "disabled"},
+            })),
+            Ok(())
+        );
     }
 
     #[test]
