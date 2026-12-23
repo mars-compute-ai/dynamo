@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass
 from typing import Any, TypeAlias
@@ -1082,6 +1083,23 @@ class SglangStreamingPostProcessor:
     - Tool call parsing via SGLang FunctionCallParser or JsonArrayParser
     """
 
+    ENV_STREAM_TOOL_CALLS = "DYN_SGLANG_STREAM_TOOL_CALLS"
+    SET_ENV_TRUE_VALUES = frozenset({"1", "true"})
+
+    @classmethod
+    def is_tool_call_streaming_enabled(cls) -> bool:
+        """Whether model-format tool calls stream as the model writes them.
+
+        With DYN_SGLANG_STREAM_TOOL_CALLS=1, a call's header (index, id, name) goes out as soon
+        as the parser reports the name, and each argument fragment as soon as the parser reports
+        it, the way SGLang's own server streams them. The delimiter gate then routes text by the
+        delimiter ids only. Off by default: calls go out whole at finish.
+
+        Returns:
+            True when DYN_SGLANG_STREAM_TOOL_CALLS is 1 or true
+        """
+        return os.environ.get(cls.ENV_STREAM_TOOL_CALLS, "").lower() in cls.SET_ENV_TRUE_VALUES
+
     def __init__(
         self,
         *,
@@ -1211,6 +1229,12 @@ class SglangStreamingPostProcessor:
         # finish, so holding the body changes nothing the client sees.
         self._call_pieces: list[tuple[str, list[str]]] = []
         self._released_whole_call = False
+        # Arguments streamed so far per tool index, present once the call's header has gone out
+        self._is_streaming_tool_calls = (
+            self.is_tool_call_streaming_enabled()
+            and isinstance(self.tool_call_parser, FunctionCallParser)
+        )
+        self._map_streamed_tool_args: dict[int, str] = {}
 
     def _strip_matched_stop_token_ids(
         self, token_ids: list[int], stop_reason: Any
@@ -1250,6 +1274,88 @@ class SglangStreamingPostProcessor:
         ):
             del token_ids[-len(matched_ids) :]
         return token_ids
+
+    def _known_tool_names(self) -> set[str]:
+        """The tool names a call may carry; empty when the request offers none."""
+        if self._named_zero_arg_tool is not None:
+            return {self._named_zero_arg_tool}
+        if not self._sglang_tools:
+            return set()
+        return {tool.function.name for tool in self._sglang_tools}
+
+    def _stream_tool_call_deltas(self, list_tool_calls: list[Any]) -> list[dict[str, Any]]:
+        """OpenAI tool_call deltas for the calls the streaming parser reported in one chunk."""
+        set_known_names = self._known_tool_names()
+        map_by_index: dict[int, dict[str, Any]] = {}
+        for tool_call in list_tool_calls:
+            tool_index = tool_call.tool_index
+            name = self._tool_call_names.get(tool_index)
+            if tool_index not in self._map_streamed_tool_args:
+                if not name or (set_known_names and name not in set_known_names):
+                    continue
+                self._tool_call_ids[tool_index] = self._tool_call_id(name, tool_index)
+                pending_arguments = "".join(self._tool_call_args.get(tool_index, []))
+                self._map_streamed_tool_args[tool_index] = pending_arguments
+                map_by_index[tool_index] = {
+                    "index": tool_index,
+                    "id": self._tool_call_ids[tool_index],
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": pending_arguments,
+                    },
+                }
+                continue
+            if tool_call.parameters:
+                self._map_streamed_tool_args[tool_index] += tool_call.parameters
+                map_entry = map_by_index.setdefault(
+                    tool_index,
+                    {
+                        "index": tool_index,
+                        "function": {"arguments": ""},
+                    },
+                )
+                map_entry["function"]["arguments"] += tool_call.parameters
+        return [map_by_index[tool_index] for tool_index in sorted(map_by_index)]
+
+    def _finish_streamed_tool_calls(self) -> list[dict[str, Any]]:
+        """The part of the final tool calls that has not streamed yet; disagreements are logged."""
+        list_rest: list[dict[str, Any]] = []
+        for tool_index in sorted(self._tool_call_names):
+            full_arguments = "".join(self._tool_call_args.get(tool_index, []))
+            sent_arguments = self._map_streamed_tool_args.get(tool_index)
+            if sent_arguments is None:
+                list_rest.append(
+                    {
+                        "index": tool_index,
+                        "id": self._tool_call_ids[tool_index],
+                        "type": "function",
+                        "function": {
+                            "name": self._tool_call_names[tool_index],
+                            "arguments": full_arguments,
+                        },
+                    }
+                )
+            elif full_arguments.startswith(sent_arguments):
+                if len(full_arguments) > len(sent_arguments):
+                    list_rest.append(
+                        {
+                            "index": tool_index,
+                            "function": {"arguments": full_arguments[len(sent_arguments) :]},
+                        }
+                    )
+            else:
+                logger.warning(
+                    "Streamed tool call %d disagrees with the finish-time parse; kept as streamed",
+                    tool_index,
+                )
+        set_dropped = set(self._map_streamed_tool_args) - set(self._tool_call_names)
+        for tool_index in sorted(set_dropped):
+            logger.warning(
+                "Streamed tool call %d was dropped by the finish-time parse; kept as streamed",
+                tool_index,
+            )
+        return list_rest
 
     def _tool_call_id(self, name: str, index: int) -> str:
         return _tool_call_id_for_parser(
@@ -1777,6 +1883,12 @@ class SglangStreamingPostProcessor:
         assert self._marker_strings is not None
         closing = self._marker_strings[1]
         present = [m for m in markers if m in normal_text]
+        if self._is_streaming_tool_calls:
+            # Streaming: the delimiter ids alone open and close the parser's input
+            if present:
+                self._in_tool_call = present[-1] != closing
+                return normal_text, ""
+            return (normal_text, "") if self._in_tool_call else ("", normal_text)
         if present:
             self._call_pieces.append((normal_text, present))
             self._in_tool_call = present[-1] != closing
@@ -1953,6 +2065,7 @@ class SglangStreamingPostProcessor:
             )
 
         # -- Tool call parsing (accumulate deltas) --
+        list_streamed_calls: list[dict[str, Any]] = []
         content_text = normal_text
         parser_text = normal_text
         if self.tool_call_parser and self._marker_by_id:
@@ -1986,10 +2099,15 @@ class SglangStreamingPostProcessor:
                     self._tool_call_names[idx] = tc.name
                 if tc.parameters:
                     self._tool_call_args.setdefault(idx, []).append(tc.parameters)
+            if self._is_streaming_tool_calls:
+                list_streamed_calls = self._stream_tool_call_deltas(tool_calls)
 
         # -- Assemble delta --
         delta: dict[str, Any] = {}
         has_content = False
+        if list_streamed_calls:
+            delta["tool_calls"] = list_streamed_calls
+            has_content = True
 
         if content_text:
             delta["content"] = content_text
@@ -2170,7 +2288,30 @@ class SglangStreamingPostProcessor:
                     delta["content"] = (delta.get("content") or "") + fallback_content
                     has_content = True
 
-        if finish_reason and self._tool_call_names:
+        if (
+            finish_reason
+            and self._is_streaming_tool_calls
+            and (self._tool_call_names or self._map_streamed_tool_args)
+        ):
+            list_rest = self._finish_streamed_tool_calls()
+            if list_rest:
+                map_by_index = {
+                    tool_call["index"]: tool_call for tool_call in delta.get("tool_calls") or []
+                }
+                for tool_call in list_rest:
+                    map_previous = map_by_index.get(tool_call["index"])
+                    if map_previous is None:
+                        map_by_index[tool_call["index"]] = tool_call
+                    else:
+                        map_previous["function"]["arguments"] = map_previous["function"].get(
+                            "arguments",
+                            "",
+                        ) + tool_call["function"].get("arguments", "")
+                delta["tool_calls"] = [
+                    map_by_index[tool_index] for tool_index in sorted(map_by_index)
+                ]
+                has_content = True
+        elif finish_reason and self._tool_call_names:
             tool_calls_out: list[dict[str, Any]] = []
             for idx in sorted(self._tool_call_names):
                 tool_calls_out.append(
