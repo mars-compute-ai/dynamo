@@ -30,6 +30,7 @@ from dynamo.llm.exceptions import InvalidArgument
 
 from .responses_history import responses_history_recipients, responses_tools_request
 from .sglang_kimi_k3 import KimiK3AnswerGate, KimiK3Request
+from .sglang_kimi_k3_schema import ToolSchema
 from .sglang_prompt_renderer import (
     KimiK3PromptRenderer,
     PromptRenderer,
@@ -638,6 +639,12 @@ def build_tool_call_guided_decoding(
                 if tool.function.name == sglang_tool_choice.function.name
             ]
         tool_call_parser_name = _normalize_sglang_parser_name(tool_call_parser_name)
+        if tool_call_parser_name == "kimi_k3":
+            for tool in guidance_tools or []:
+                if isinstance(tool.function.parameters, dict):
+                    tool.function.parameters = ToolSchema.grammar_schema(
+                        tool.function.parameters
+                    )
         try:
             parser = FunctionCallParser(
                 tools=guidance_tools,

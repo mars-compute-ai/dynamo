@@ -132,3 +132,29 @@ def test_unreachable_bounds_are_dropped_issue_3() -> None:
     assert properties["v"]["maxLength"] == 50
     assert properties["a"]["maxItems"] == 76800
     assert not ToolSchema.drop_unreachable_bounds(dict(HUGE), None)
+
+
+def test_grammar_schema_matches_patterns_anywhere() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "keyword": {"type": "string", "pattern": "\\S"},
+            "code": {"type": "string", "pattern": "^[A-Z]+$"},
+            "prefix": {"type": "string", "pattern": "^ab"},
+            "pattern": {"type": "string", "description": "a property named pattern"},
+            "list": {"type": "array", "items": {"type": "string", "pattern": "x$"}},
+        },
+    }
+    grammar = ToolSchema.grammar_schema(schema)
+    map_properties = grammar["properties"]
+    assert map_properties["keyword"]["pattern"] == ".*(?:\\S).*"
+    assert map_properties["code"]["pattern"] == "^[A-Z]+$"
+    assert map_properties["prefix"]["pattern"] == "(?:ab).*"
+    assert map_properties["pattern"] == {"type": "string", "description": "a property named pattern"}
+    assert map_properties["list"]["items"]["pattern"] == ".*(?:x)"
+    assert schema["properties"]["keyword"]["pattern"] == "\\S"
+
+
+def test_grammar_schema_drops_lookarounds() -> None:
+    schema = {"type": "object", "properties": {"fact": {"type": "string", "pattern": "(?<=a)b"}}}
+    assert ToolSchema.grammar_schema(schema)["properties"]["fact"] == {"type": "string"}
