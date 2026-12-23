@@ -1148,7 +1148,9 @@ async fn anthropic_named_tool_choice_requires_a_name_before_dispatch() {
                     "type": "object", "properties": {"city": {"type": "string"}}
                 }}
             ],
-            "tool_choice": {"type": "tool"}
+            "tool_choice": {"type": "tool"},
+            // Forcing a tool needs thinking off.
+            "thinking": {"type": "disabled"}
         });
 
         let response = post_json(&svc, "/v1/messages", body.clone()).await;

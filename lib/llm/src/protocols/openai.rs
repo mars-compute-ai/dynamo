@@ -15,6 +15,7 @@ use crate::protocols::openai::common_ext::CommonExtProvider;
 use crate::types::TokenIdType;
 
 pub mod audios;
+pub mod bare_media_urls;
 pub mod batches;
 pub mod chat_completions;
 pub mod classify;
@@ -23,10 +24,12 @@ pub mod completions;
 pub(crate) mod delta_common;
 pub mod embeddings;
 pub mod images;
+pub mod internal_content;
 #[cfg(test)]
 mod media_fixtures;
 #[cfg(test)]
 mod media_schemas;
+pub mod message_tools;
 pub mod models;
 pub mod pooling;
 pub mod rerank;

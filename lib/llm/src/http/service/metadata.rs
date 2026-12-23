@@ -160,6 +160,39 @@ pub(super) fn attach_x_request_id<T: Send + Sync + 'static>(
     }
 }
 
+/// The public protocol a generation request came in on.
+///
+/// Messages and Responses requests are converted into chat requests before the
+/// chat engine sees them; the engine reads the original protocol from the
+/// request-context metadata [`RequestProtocol::METADATA_KEY`] to apply rules
+/// that hold for one protocol only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestProtocol {
+    Chat,
+    Messages,
+    Responses,
+}
+
+impl RequestProtocol {
+    /// Request-context metadata key naming the protocol.
+    pub(crate) const METADATA_KEY: &str = "dynamo.protocol";
+
+    /// The metadata value naming this protocol.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Messages => "messages",
+            Self::Responses => "responses",
+        }
+    }
+
+    /// Name this protocol in the request's metadata, replacing any value a
+    /// client sent through metadata headers.
+    pub(crate) fn mark<T: Send + Sync + 'static>(self, request: &mut Context<T>) {
+        request.insert_metadata(Self::METADATA_KEY, self.as_str());
+    }
+}
+
 /// Extract all `<prefix><key>: <value>` gRPC metadata entries as a metadata map.
 ///
 /// Binary metadata entries and non-UTF-8 values are ignored.
@@ -192,6 +225,35 @@ pub fn extract_metadata_from_grpc(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn request_protocol_mark_replaces_a_client_value() {
+        let mut request = Context::with_id_and_metadata(
+            (),
+            "request".to_string(),
+            BTreeMap::from([(
+                RequestProtocol::METADATA_KEY.to_string(),
+                "messages".to_string(),
+            )]),
+        );
+        RequestProtocol::Chat.mark(&mut request);
+        assert_eq!(
+            request
+                .metadata()
+                .get(RequestProtocol::METADATA_KEY)
+                .map(String::as_str),
+            Some("chat")
+        );
+        RequestProtocol::Responses.mark(&mut request);
+        assert_eq!(
+            request
+                .metadata()
+                .get(RequestProtocol::METADATA_KEY)
+                .map(String::as_str),
+            Some("responses")
+        );
+        assert_eq!(RequestProtocol::Messages.as_str(), "messages");
+    }
+
     use super::*;
     use axum::http::HeaderName;
     use tonic::metadata::{MetadataKey, MetadataValue};

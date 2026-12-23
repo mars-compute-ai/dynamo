@@ -20,14 +20,18 @@ use http_body::{Frame, SizeHint};
 
 use super::Metrics;
 use super::RouteDoc;
+use super::error_envelope::{ApiSurface, ErrorEnvelope};
 use super::frontend_extension::{
     FrontendExtensionContext, FrontendRouteExtension, FrontendRouteSet,
 };
+use super::gateway_auth::GatewayAuth;
 use super::metrics;
 use super::metrics::{
     register_frontend_metrics_start_time_metric, register_lora_allocation_metrics,
     register_model_ready_metric,
 };
+use super::provider_headers::ProviderHeaders;
+use super::request_admission::RequestAdmission;
 use super::worker_metrics::register_worker_metrics;
 use crate::discovery::ModelManager;
 use crate::endpoint_type::EndpointType;
@@ -98,7 +102,7 @@ async fn unmatched_route_fallback(
 }
 
 /// Returns whether `path` is `namespace` or a route beneath it.
-fn path_within_namespace(path: &str, namespace: &str) -> bool {
+pub(super) fn path_within_namespace(path: &str, namespace: &str) -> bool {
     let namespace = namespace.trim_end_matches('/');
     path.strip_prefix(namespace)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -197,22 +201,26 @@ async fn track_inflight_inference(
     let (parts, body) = response.into_parts();
     // Keep the permit alive until the full response body, including streams,
     // finishes or is dropped.
-    Response::from_parts(
-        parts,
-        Body::new(InflightResponseBody {
-            body,
-            _permit: permit,
-        }),
-    )
+    Response::from_parts(parts, Body::new(InflightResponseBody::new(body, permit)))
 }
 
 /// Preserve framing metadata and trailers while holding the response's admission.
-struct InflightResponseBody {
+pub(super) struct InflightResponseBody<P> {
     body: Body,
-    _permit: InflightPermit,
+    _permit: P,
 }
 
-impl HttpBody for InflightResponseBody {
+impl<P> InflightResponseBody<P> {
+    /// A body that holds `permit` until `body` finishes or is dropped.
+    pub(super) fn new(body: Body, permit: P) -> Self {
+        Self {
+            body,
+            _permit: permit,
+        }
+    }
+}
+
+impl<P: Unpin> HttpBody for InflightResponseBody<P> {
     type Data = Bytes;
     type Error = axum::Error;
 
@@ -1808,10 +1816,22 @@ impl HttpServiceConfigBuilder {
                 Some((doc.path().to_owned(), protocol))
             })
             .collect();
+        let anthropic_path: Option<Arc<str>> = anthropic_endpoints_enabled.then(|| {
+            var(HTTP_SVC_ANTHROPIC_PATH_ENV)
+                .unwrap_or_else(|_| super::anthropic::DEFAULT_MESSAGES_PATH.to_string())
+                .into()
+        });
+        let api_surface = ApiSurface::new(anthropic_path.clone());
         let mut inference_router = axum::Router::new();
         for (_, route_docs, route) in endpoint_routes {
             append_route_docs(&mut all_docs, &mut seen_route_docs, route_docs)?;
             inference_router = inference_router.merge(route);
+        }
+        if let Some(admission) = RequestAdmission::from_env(api_surface.clone())? {
+            inference_router = inference_router.layer(axum::middleware::from_fn_with_state(
+                Arc::new(admission),
+                RequestAdmission::middleware,
+            ));
         }
         inference_router = inference_router.layer(
             TraceLayer::new_for_http()
@@ -1877,13 +1897,7 @@ impl HttpServiceConfigBuilder {
         // inference permit or return `503` while the service is draining.
         let unmatched_router = axum::Router::new()
             .fallback(unmatched_route_fallback)
-            .with_state(UnmatchedRouteState {
-                anthropic_path: anthropic_endpoints_enabled.then(|| {
-                    var(HTTP_SVC_ANTHROPIC_PATH_ENV)
-                        .unwrap_or_else(|_| super::anthropic::DEFAULT_MESSAGES_PATH.to_string())
-                        .into()
-                }),
-            })
+            .with_state(UnmatchedRouteState { anthropic_path })
             .layer(
                 // Use the inference span maker so 404s retain method, URI, and request ID
                 // at the default log level.
@@ -1892,6 +1906,46 @@ impl HttpServiceConfigBuilder {
                     .on_response(on_response),
             );
         let router = router.fallback_service(unmatched_router);
+
+        let list_generation_paths = [
+            (HTTP_SVC_CHAT_PATH_ENV, "/v1/chat/completions"),
+            (HTTP_SVC_RESPONSES_PATH_ENV, "/v1/responses"),
+        ]
+        .into_iter()
+        .map(|(env, default)| var(env).unwrap_or_else(|_| default.to_string()))
+        .chain(api_surface.anthropic_path().map(str::to_owned))
+        .collect();
+        let router = match ProviderHeaders::from_env(list_generation_paths) {
+            Some(provider) => router.layer(axum::middleware::from_fn_with_state(
+                Arc::new(provider),
+                ProviderHeaders::middleware,
+            )),
+            None => router,
+        };
+
+        let router = match ErrorEnvelope::from_env(api_surface.clone()) {
+            Some(envelope) => router.layer(axum::middleware::from_fn_with_state(
+                Arc::new(envelope),
+                ErrorEnvelope::middleware,
+            )),
+            None => router,
+        };
+
+        let list_probe_paths = [
+            (HTTP_SVC_HEALTH_PATH_ENV, "/health"),
+            (HTTP_SVC_LIVE_PATH_ENV, "/live"),
+            (HTTP_SVC_METRICS_PATH_ENV, "/metrics"),
+        ]
+        .into_iter()
+        .map(|(env, default)| var(env).unwrap_or_else(|_| default.to_string()))
+        .collect();
+        let router = match GatewayAuth::from_env(api_surface, list_probe_paths) {
+            Some(auth) => router.layer(axum::middleware::from_fn_with_state(
+                Arc::new(auth),
+                GatewayAuth::middleware,
+            )),
+            None => router,
+        };
 
         // Echo x-request-id from request to response headers for client correlation
         let router = router.layer(axum::middleware::from_fn(echo_request_id_header));

@@ -46,7 +46,7 @@ use super::{
         monitor_for_disconnects_with_error_signal, monitor_for_responses_disconnects,
     },
     error::{ContextLengthDetails, HttpError, Protocol, invalid_argument, public_message_for},
-    metadata::{attach_x_request_id, extract_metadata_from_http},
+    metadata::{RequestProtocol, attach_x_request_id, extract_metadata_from_http},
     metrics::{
         CancellationLabels, Endpoint, ErrorType, EventConverter,
         process_chat_response_and_observe_metrics,
@@ -72,11 +72,14 @@ use crate::protocols::common::input_trigger::{
     classify_chat_request, classify_completion_request, classify_response_request,
 };
 use crate::protocols::common::metadata_upload::UniqueJsonValue;
+use crate::protocols::openai::bare_media_urls::BareMediaUrls;
 use crate::protocols::openai::chat_completions::{
     aggregator::ChatCompletionAggregator,
     allowed_tools::{AllowedToolsRequest, ToolAllowlist},
     tool_call_merge::{ToolCallMergeOutcome, merge_tool_call_chunk},
 };
+use crate::protocols::openai::internal_content::InternalContent;
+use crate::protocols::openai::message_tools::MessageTools;
 use crate::protocols::openai::{
     MediaDelivery, ParsingOptions,
     audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
@@ -100,6 +103,7 @@ use crate::protocols::openai::{
     },
     videos::{NvCreateVideoRequest, NvVideosResponse},
 };
+use crate::protocols::session_key::{SessionApi, derive_session_id};
 use crate::protocols::unified::UnifiedRequest;
 use crate::request_template::{RequestTemplate, resolve_request_model};
 use crate::types::Annotated;
@@ -120,6 +124,12 @@ pub const DYNAMO_REQUEST_ID_HEADER: &str = "x-dynamo-request-id";
 pub const ANNOTATION_REQUEST_ID: &str = "request_id";
 
 const VALIDATION_PREFIX: &str = "Validation: ";
+/// The `top_p` a Responses `top_p: 0` (greedy) is forwarded as.
+const GREEDY_TOP_P: f32 = 1e-9;
+/// Answer to a Responses request that needs stored state (R15).
+const STATELESS_RESPONSES_MESSAGE: &str = "Stateful Responses are not offered by this service \
+     (previous_response_id, conversation, retrieving or deleting stored responses). Send the full \
+     conversation in 'input'; store=true is accepted but nothing is stored.";
 const BATCH_FILE_STORAGE_NOT_IMPLEMENTED: &str = "Batch file storage is not implemented yet.";
 const BATCH_JOB_STATE_NOT_IMPLEMENTED: &str =
     "Batch job lifecycle persistence is not implemented yet.";
@@ -1276,6 +1286,27 @@ where
     Ok(request)
 }
 
+/// Give a request that names no session the one derived from its conversation start, so each turn
+/// of a conversation keeps to the worker whose prefix cache holds it. A session header wins.
+pub(super) fn attach_derived_session_affinity<T: Send + Sync + 'static>(
+    request: &mut Context<T>,
+    api: SessionApi,
+    body: &[u8],
+) {
+    if request
+        .get::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
+        .is_ok()
+    {
+        return;
+    }
+    if let Some(session_id) = derive_session_id(api, body) {
+        request.insert(
+            SESSION_AFFINITY_CONTEXT_KEY,
+            SessionAffinityId::new(session_id),
+        );
+    }
+}
+
 /// Record how long a gateway held the request before forwarding it, from its routing header.
 /// Like the other routing headers it is honored only while NvExt is enabled.
 pub(super) fn attach_upstream_elapsed<T: Send + Sync + 'static>(
@@ -1397,6 +1428,7 @@ async fn handler_completions(
             Some(classify_completion_request(request))
         })?;
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
+    attach_derived_session_affinity(&mut request, SessionApi::Completions, &body);
     let context = request.context();
 
     // create the connection handles
@@ -2737,7 +2769,12 @@ async fn handler_chat_completions(
             return Err(error);
         }
     };
-    let (mut request, allowed_tools) = match parse_chat_completion_request(&body) {
+    let parsed = parse_chat_completion_request(&body).or_else(|error| {
+        BareMediaUrls::normalize(&body).map_or(Err(error), |normalized| {
+            parse_chat_completion_request(&normalized)
+        })
+    });
+    let (mut request, allowed_tools) = match parsed {
         Ok(request) => request,
         Err(error) => {
             lifecycle_request.record_session(&request_id, None);
@@ -2745,6 +2782,12 @@ async fn handler_chat_completions(
             return Err(error);
         }
     };
+    if let Err(message) = MessageTools::check(&body) {
+        let error = ErrorMessage::from_anyhow(invalid_argument(message).into(), "Invalid messages");
+        lifecycle_request.record_session(&request_id, None);
+        terminal.finish(terminal_outcome_for_error_response(&error));
+        return Err(error);
+    }
     if *FORCE_INCLUDE_USAGE && request.inner.stream.unwrap_or(false) {
         delta_common::force_include_usage(&mut request.inner.stream_options);
     }
@@ -2804,6 +2847,11 @@ async fn handler_chat_completions(
             }
         };
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
+    attach_derived_session_affinity(&mut request, SessionApi::Chat, &body);
+    RequestProtocol::Chat.mark(&mut request);
+    if InternalContent::is_requested(&body) {
+        request.insert(InternalContent::CONTEXT_KEY, true);
+    }
     if let Some(captured) = crate::request_trace::payload::capture_http_headers(&headers) {
         request.insert(
             crate::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,
@@ -4945,6 +4993,11 @@ async fn handler_responses(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateResponse = parse_json_request("responses", &body)?;
+    // `top_p: 0` asks for greedy sampling, which samplers take as the
+    // smallest positive nucleus (R15).
+    if request.inner.top_p == Some(0.0) {
+        request.inner.top_p = Some(GREEDY_TOP_P);
+    }
 
     // return a 503 if the service or model is not ready.
     // Resolve the templated model first so empty/missing `model` fields
@@ -4991,11 +5044,17 @@ async fn handler_responses(
             Some(classify_response_request(request))
         })?;
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
+    attach_derived_session_affinity(&mut request, SessionApi::Responses, &body);
+    RequestProtocol::Responses.mark(&mut request);
     if let Some(captured) = crate::request_trace::payload::capture_http_headers(&headers) {
         request.insert(
             crate::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,
             captured,
         );
+    }
+    let response_headers = ResponseHeaders::default();
+    if !streaming || state.streaming_backend_error_check() != BackendErrorCheck::Skip {
+        request.insert(RESPONSE_HEADERS_CONTEXT_KEY, response_headers.clone());
     }
     let context = request.context();
 
@@ -5021,7 +5080,7 @@ async fn handler_responses(
     // without need to be cancelled.
     connection_handle.disarm();
 
-    response
+    with_response_headers(response, response_headers.take())
 }
 
 /// Serve Responses requests through Chat Completions, retaining request metadata
@@ -5499,9 +5558,13 @@ pub fn validate_response_unsupported_fields(
             VALIDATION_PREFIX.to_string() + "`background: true` is not supported.",
         ));
     }
-    if inner.previous_response_id.is_some() {
-        return Some(ErrorMessage::not_implemented_error(
-            VALIDATION_PREFIX.to_string() + "`previous_response_id` is not supported.",
+    if inner.previous_response_id.is_some() || inner.conversation.is_some() {
+        return Some(ErrorMessage::from_http_error(
+            ErrorClass::InvalidRequest,
+            HttpError {
+                code: StatusCode::BAD_REQUEST.as_u16(),
+                message: STATELESS_RESPONSES_MESSAGE.to_string(),
+            },
         ));
     }
     if inner.prompt.is_some() {
@@ -9751,6 +9814,21 @@ mod tests {
             let result = validate_response_unsupported_fields(&req);
             assert!(result.is_some(), "Expected rejection for `{field}`");
         }
+    }
+
+    #[tokio::test]
+    async fn stateful_responses_are_refused_with_400() {
+        let mut req = make_base_request();
+        req.inner.previous_response_id = Some("resp_1".into());
+        let response = validate_response_unsupported_fields(&req)
+            .expect("previous_response_id refused")
+            .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("error body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json error body");
+        assert_eq!(body["message"], STATELESS_RESPONSES_MESSAGE);
     }
 
     /// Pass-through metadata fields (`prompt_cache_key`,

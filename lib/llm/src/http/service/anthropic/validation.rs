@@ -126,6 +126,11 @@ impl<T: DeserializeOwned> ValidatedRequest<T> {
         }
     }
 
+    /// The raw request body (a shared handle, not a copy).
+    pub(super) fn body(&self) -> Bytes {
+        self.body.clone()
+    }
+
     /// Best-effort labels; validation and typed parsing run inside the handler's metrics guard.
     pub(super) fn identity(&self) -> (String, bool) {
         (self.model.clone(), self.stream)

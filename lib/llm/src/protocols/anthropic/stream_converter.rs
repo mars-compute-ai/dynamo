@@ -13,6 +13,7 @@ use dynamo_protocols::types::{
 };
 use uuid::Uuid;
 
+use super::thinking_signature::ThinkingSignature;
 use super::types::{
     AnthropicDelta, AnthropicErrorBody, AnthropicMessageDeltaBody, AnthropicMessageResponse,
     AnthropicResponseContentBlock, AnthropicStopReason, AnthropicStreamEvent, AnthropicUsage,
@@ -31,6 +32,7 @@ pub struct AnthropicStreamConverter {
     thinking_block_started: bool,
     thinking_block_closed: bool,
     thinking_block_index: u32,
+    thinking_signature: ThinkingSignature,
     // Text tracking
     text_block_started: bool,
     text_block_closed: bool,
@@ -105,6 +107,7 @@ impl AnthropicStreamConverter {
             thinking_block_started: false,
             thinking_block_closed: false,
             thinking_block_index: 0,
+            thinking_signature: ThinkingSignature::default(),
             text_block_started: false,
             text_block_closed: false,
             text_block_index: 0,
@@ -619,6 +622,7 @@ impl AnthropicStreamConverter {
                 }
 
                 // Emit thinking delta
+                self.thinking_signature.update(reasoning);
                 let block_delta = AnthropicStreamEvent::ContentBlockDelta {
                     index: self.thinking_block_index,
                     delta: AnthropicDelta::ThinkingDelta {
@@ -644,18 +648,11 @@ impl AnthropicStreamConverter {
                 // Close thinking block before text starts (Anthropic spec: thinking → text → tool_use)
                 if self.thinking_block_started && !self.thinking_block_closed {
                     self.thinking_block_closed = true;
-                    // Emit signature delta to close the thinking block.
-                    // The engine doesn't produce Anthropic-style cryptographic signatures,
-                    // so we use "erased" (the standard placeholder per the Anthropic spec).
-                    // When `api_context` is available and the original request had
-                    // `thinking.thinking_type == "enabled"`, this is expected — the backend
-                    // simply doesn't generate real signatures. If/when the backend starts
-                    // returning real signatures, we can use the context to validate or
-                    // pass them through instead of hardcoding "erased".
+                    // Sign the block over its whole thinking text (5.10).
                     let sig_delta = AnthropicStreamEvent::ContentBlockDelta {
                         index: self.thinking_block_index,
                         delta: AnthropicDelta::SignatureDelta {
-                            signature: "erased".to_string(),
+                            signature: self.thinking_signature.finish(),
                         },
                     };
                     events.push(self.serialize_event("content_block_delta", &sig_delta));
@@ -705,7 +702,7 @@ impl AnthropicStreamConverter {
                     let sig_delta = AnthropicStreamEvent::ContentBlockDelta {
                         index: self.thinking_block_index,
                         delta: AnthropicDelta::SignatureDelta {
-                            signature: "erased".to_string(),
+                            signature: self.thinking_signature.finish(),
                         },
                     };
                     events.push(self.serialize_event("content_block_delta", &sig_delta));
@@ -785,7 +782,7 @@ impl AnthropicStreamConverter {
             let sig_delta = AnthropicStreamEvent::ContentBlockDelta {
                 index: self.thinking_block_index,
                 delta: AnthropicDelta::SignatureDelta {
-                    signature: "erased".to_string(),
+                    signature: self.thinking_signature.finish(),
                 },
             };
             events.push(self.serialize_event("content_block_delta", &sig_delta));
@@ -1026,6 +1023,7 @@ impl AnthropicStreamConverter {
                     events.push(make_tagged_event("content_block_start", &ev));
                 }
 
+                self.thinking_signature.update(reasoning);
                 let ev = AnthropicStreamEvent::ContentBlockDelta {
                     index: self.thinking_block_index,
                     delta: AnthropicDelta::ThinkingDelta {
@@ -1053,7 +1051,7 @@ impl AnthropicStreamConverter {
                     let ev = AnthropicStreamEvent::ContentBlockDelta {
                         index: self.thinking_block_index,
                         delta: AnthropicDelta::SignatureDelta {
-                            signature: "erased".to_string(),
+                            signature: self.thinking_signature.finish(),
                         },
                     };
                     events.push(make_tagged_event("content_block_delta", &ev));
@@ -1099,7 +1097,7 @@ impl AnthropicStreamConverter {
                     let ev = AnthropicStreamEvent::ContentBlockDelta {
                         index: self.thinking_block_index,
                         delta: AnthropicDelta::SignatureDelta {
-                            signature: "erased".to_string(),
+                            signature: self.thinking_signature.finish(),
                         },
                     };
                     events.push(make_tagged_event("content_block_delta", &ev));
@@ -1145,7 +1143,7 @@ impl AnthropicStreamConverter {
             let ev = AnthropicStreamEvent::ContentBlockDelta {
                 index: self.thinking_block_index,
                 delta: AnthropicDelta::SignatureDelta {
-                    signature: "erased".to_string(),
+                    signature: self.thinking_signature.finish(),
                 },
             };
             events.push(make_tagged_event("content_block_delta", &ev));
@@ -1603,14 +1601,14 @@ mod tests {
             (
                 FinishReason::Stop,
                 Some(serde_json::json!("</answer>")),
-                "stop_sequence",
-                Some("</answer>"),
+                "end_turn",
+                None::<&str>,
             ),
             (
                 FinishReason::Stop,
                 Some(serde_json::json!("\n\nHuman:")),
-                "stop_sequence",
-                Some("\n\nHuman:"),
+                "end_turn",
+                None,
             ),
             (FinishReason::Stop, None, "end_turn", None),
             (
@@ -1746,11 +1744,12 @@ mod tests {
                     .find(|event| event["type"] == "message_delta")
                     .unwrap();
                 assert_eq!(
-                    terminal["delta"]["stop_reason"], "stop_sequence",
+                    terminal["delta"]["stop_reason"], "end_turn",
                     "{parser}: {text}"
                 );
                 assert_eq!(
-                    terminal["delta"]["stop_sequence"], "</answer>",
+                    terminal["delta"]["stop_sequence"],
+                    serde_json::Value::Null,
                     "{parser}: {text}"
                 );
             }

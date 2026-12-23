@@ -39,6 +39,7 @@ use super::{
         CancellationLabels, Endpoint, ErrorType, InflightGuard,
         process_chat_response_and_observe_metrics as process_response_and_observe_metrics,
     },
+    response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders},
     service_v2::{self, BackendErrorCheck},
 };
 use crate::engines::ValidateRequest;
@@ -47,7 +48,8 @@ use crate::protocols::anthropic::stream_converter::AnthropicStreamConverter;
 use crate::protocols::anthropic::types::{
     AnthropicContentBlock, AnthropicCountTokensRequest, AnthropicCountTokensResponse,
     AnthropicCreateMessageRequest, AnthropicErrorBody, AnthropicErrorResponse, AnthropicMessage,
-    AnthropicMessageContent, AnthropicTool, SystemContent, chat_completion_to_anthropic_response,
+    AnthropicMessageContent, AnthropicTool, AnthropicToolChoice, AnthropicToolChoiceMode,
+    SystemContent, chat_completion_to_anthropic_response,
 };
 use crate::protocols::common::extensions::{
     AGENT_CONTEXT_CONTEXT_KEY, SESSION_AFFINITY_CONTEXT_KEY, agent_context_from_headers,
@@ -59,6 +61,7 @@ use crate::protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
     NvCreateChatCompletionStreamResponse, aggregator::ChatCompletionAggregator,
 };
+use crate::protocols::session_key::SessionApi;
 use crate::protocols::unified::UnifiedRequest;
 use crate::request_template::{RequestTemplate, resolve_request_model};
 use crate::types::Annotated;
@@ -68,7 +71,7 @@ use super::error::{
     ClientErrorAction, Protocol, SanitizedError, anthropic_context_length_message,
     find_canonical_error_in_chain, http_action_for_error, invalid_argument, public_message_for,
 };
-use super::metadata::{attach_x_request_id, extract_metadata_from_http};
+use super::metadata::{RequestProtocol, attach_x_request_id, extract_metadata_from_http};
 use super::openai::{get_body_limit, get_or_create_request_id, warn_nvext_disabled};
 
 mod validation;
@@ -485,6 +488,7 @@ async fn handler_anthropic_messages(
             .into_marked_response(&mut inflight_guard));
         }
     }
+    let raw_body = request.body();
     let mut request = request.into_request(&headers).map_err(|error| {
         AnthropicHandlerError::validation(error).into_marked_response(&mut inflight_guard)
     })?;
@@ -534,6 +538,12 @@ async fn handler_anthropic_messages(
         request.insert(SESSION_AFFINITY_CONTEXT_KEY, session_affinity);
     }
     super::openai::attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
+    super::openai::attach_derived_session_affinity(&mut request, SessionApi::Messages, &raw_body);
+    RequestProtocol::Messages.mark(&mut request);
+    let response_headers = ResponseHeaders::default();
+    if !streaming || state.streaming_backend_error_check() != BackendErrorCheck::Skip {
+        request.insert(RESPONSE_HEADERS_CONTEXT_KEY, response_headers.clone());
+    }
     let context = request.context();
 
     // Create connection handles
@@ -564,7 +574,9 @@ async fn handler_anthropic_messages(
     })?;
 
     connection_handle.disarm();
-    response
+    let mut response = response.unwrap_or_else(|response| response);
+    response_headers.apply_to(&mut response);
+    Ok(response)
 }
 
 /// Core logic for the Anthropic Messages endpoint.
@@ -662,6 +674,15 @@ async fn anthropic_messages(
         .as_ref()
         .is_some_and(|t| t.thinking_type == "disabled");
 
+    MessagesEntrance::check(&orig_request).map_err(|message| {
+        AnthropicHandlerError::validation(message).into_marked_response(&mut inflight_guard)
+    })?;
+    // Answered after conversion, so a malformed tool_choice gets its own message.
+    let forced_tool_refusal = MessagesEntrance::forced_tool_refusal(&orig_request);
+    let effort = MessagesEffort::of(&orig_request).map_err(|message| {
+        AnthropicHandlerError::validation(message).into_marked_response(&mut inflight_guard)
+    })?;
+
     // Convert Anthropic request -> UnifiedRequest -> Chat Completion request
     let unified_request: UnifiedRequest = orig_request.try_into().map_err(|e: anyhow::Error| {
         tracing::error!(
@@ -676,6 +697,11 @@ async fn anthropic_messages(
     // Extract the API context before consuming the UnifiedRequest — this
     // carries Anthropic-specific fields (thinking config, cache breakpoints,
     // etc.) that the stream converter needs for faithful response reconstruction.
+    if let Some(message) = forced_tool_refusal {
+        return Err(
+            AnthropicHandlerError::validation(message).into_marked_response(&mut inflight_guard)
+        );
+    }
     let anthropic_ctx = unified_request.anthropic_context().cloned();
     let mut chat_request = unified_request.into_inner();
     apply_anthropic_nvext_policy(&mut chat_request, &headers, state.nvext_enabled());
@@ -719,6 +745,9 @@ async fn anthropic_messages(
         prompt_injected_reasoning,
         state.chat_template_defaults(),
     );
+    if let Some(effort) = effort {
+        effort.apply(&mut chat_request);
+    }
 
     let mut request = context.map(|_req| chat_request);
 
@@ -1059,9 +1088,11 @@ async fn anthropic_messages(
 // ---------------------------------------------------------------------------
 
 /// Handler for POST /v1/messages/count_tokens.
-/// Returns an estimated input token count using a len/3 heuristic.
+/// Returns the prompt tokens the chat engine renders when
+/// [`EngineTokenCount`] is enabled, else an estimate from a len/3 heuristic.
 async fn handler_count_tokens(
-    State((state, _template)): State<(Arc<service_v2::State>, Option<RequestTemplate>)>,
+    State((state, template)): State<(Arc<service_v2::State>, Option<RequestTemplate>)>,
+    Extension(AnthropicRequestId(request_id)): Extension<AnthropicRequestId>,
     headers: HeaderMap,
     request: ValidatedRequest<AnthropicCountTokensRequest>,
 ) -> Result<Response, Response> {
@@ -1079,11 +1110,145 @@ async fn handler_count_tokens(
     if state.strip_anthropic_preamble_enabled() {
         strip_billing_preamble(&mut request.system);
     }
-    let tokens = request.estimate_tokens();
+    let tokens = if EngineTokenCount::is_enabled() {
+        EngineTokenCount::count(EngineTokenCount {
+            state,
+            template,
+            headers,
+            request_id,
+            request,
+        })
+        .await?
+    } else {
+        request.estimate_tokens()
+    };
     Ok(Json(AnthropicCountTokensResponse {
         input_tokens: tokens,
     })
     .into_response())
+}
+
+/// A count_tokens request answered by the chat engine: the prompt rendered and
+/// billed exactly as a one-token Messages request with the same input would be,
+/// as SGLang's own count did. The engine sees the request-context metadata
+/// [`EngineTokenCount::METADATA_RENDER_ONLY`], which lets a chat processor that
+/// knows it answer with the usage alone; one that does not runs the one-token
+/// request.
+pub(crate) struct EngineTokenCount {
+    state: Arc<service_v2::State>,
+    template: Option<RequestTemplate>,
+    headers: HeaderMap,
+    request_id: String,
+    request: AnthropicCountTokensRequest,
+}
+
+impl EngineTokenCount {
+    /// Environment switch; any truthy value counts through the engine.
+    pub(crate) const ENV_ENABLE: &str = "DYN_HTTP_COUNT_TOKENS_BY_ENGINE";
+    /// Request-context metadata key that asks the chat processor to render the
+    /// prompt and answer with its usage, without generating.
+    pub(crate) const METADATA_RENDER_ONLY: &str = "dynamo.render_only";
+    /// Value of [`Self::METADATA_RENDER_ONLY`] for a token count.
+    pub(crate) const RENDER_ONLY_COUNT_TOKENS: &str = "count_tokens";
+    /// Output cap of the request the count is made from.
+    const MAX_TOKENS: u32 = 1;
+
+    /// Whether [`Self::ENV_ENABLE`] turns the engine count on; read once.
+    pub(crate) fn is_enabled() -> bool {
+        static IS_ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            dynamo_runtime::config::env_is_truthy(EngineTokenCount::ENV_ENABLE)
+        });
+        *IS_ENABLED
+    }
+
+    /// The prompt tokens of the request in the Chat sense: Messages
+    /// `input_tokens` plus `cache_read_input_tokens`.
+    ///
+    /// # Errors
+    ///
+    /// The engine's error answer, or a 500 when its answer states no usage.
+    async fn count(self) -> Result<u32, Response> {
+        let message_request = Self::message_request(self.request).map_err(|error| {
+            AnthropicHandlerError::validation(error.to_string()).into_response()
+        })?;
+        let metadata = extract_metadata_from_http(&self.headers)
+            .map_err(|err| AnthropicHandlerError::validation(err.to_string()).into_response())?;
+        let mut request =
+            Context::with_id_and_metadata(message_request, self.request_id.clone(), metadata);
+        attach_x_request_id(&mut request, &self.headers);
+        RequestProtocol::Messages.mark(&mut request);
+        request.insert_metadata(Self::METADATA_RENDER_ONLY, Self::RENDER_ONLY_COUNT_TOKENS);
+        let metric_model = self
+            .state
+            .manager()
+            .metric_model_for(&request.model)
+            .to_string();
+        let inflight_guard = self.state.metrics_clone().create_inflight_guard(
+            &metric_model,
+            Endpoint::AnthropicMessages,
+            false,
+            &self.request_id,
+        );
+        let (mut connection_handle, stream_handle) = create_connection_monitor(
+            request.context(),
+            Some(self.state.metrics_clone()),
+            CancellationLabels {
+                model: metric_model,
+                endpoint: Endpoint::AnthropicMessages.to_string(),
+                request_type: "unary".to_string(),
+            },
+        )
+        .await;
+        let answer = anthropic_messages(
+            self.state,
+            self.template,
+            request,
+            self.headers,
+            stream_handle,
+            inflight_guard,
+        )
+        .await;
+        connection_handle.disarm();
+        let answer = answer?;
+        if !answer.status().is_success() {
+            return Err(answer);
+        }
+        let bytes = axum::body::to_bytes(answer.into_body(), get_body_limit())
+            .await
+            .map_err(|error| Self::failure(&error))?;
+        let usage = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|error| Self::failure(&error))?
+            .get("usage")
+            .cloned()
+            .unwrap_or_default();
+        let count = |name: &str| usage.get(name).and_then(serde_json::Value::as_u64);
+        let input_tokens = count("input_tokens")
+            .ok_or_else(|| Self::failure(&"the engine's answer states no usage"))?;
+        let total = input_tokens + count("cache_read_input_tokens").unwrap_or_default();
+        u32::try_from(total).map_err(|error| Self::failure(&error))
+    }
+
+    /// The one-token Messages request with the count request's input.
+    fn message_request(
+        request: AnthropicCountTokensRequest,
+    ) -> Result<AnthropicCreateMessageRequest, serde_json::Error> {
+        let value = serde_json::json!({
+            "model": request.model,
+            "max_tokens": Self::MAX_TOKENS,
+            "messages": request.messages,
+            "system": request.system,
+            "tools": request.tools,
+            "stream": false,
+        });
+        serde_json::from_value(value)
+    }
+
+    fn failure(error: &dyn std::fmt::Display) -> Response {
+        anthropic_sanitized_error_with_details(
+            SanitizedError::Internal,
+            format!("count_tokens through the engine failed: {error}"),
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1364,6 +1529,181 @@ fn gate_anthropic_nvext(
     Ok(())
 }
 
+/// Entrance checks Kimi-K3.1-Pro's vendor API makes on a Messages request
+/// before it is converted, answered 400 in the Anthropic shape.
+pub(crate) struct MessagesEntrance;
+
+impl MessagesEntrance {
+    /// Most stop sequences a request may state.
+    const MAX_STOP_SEQUENCES: usize = 5;
+    /// Longest stop sequence, in UTF-8 bytes.
+    const MAX_STOP_SEQUENCE_BYTES: usize = 32;
+    /// Tool types whose name and input schema are checked.
+    const LIST_CLIENT_TOOL_TYPES: [&str; 1] = ["custom"];
+
+    /// Check a Messages request.
+    ///
+    /// # Errors
+    ///
+    /// The client-facing message of the first failed check.
+    pub(crate) fn check(request: &AnthropicCreateMessageRequest) -> Result<(), String> {
+        Self::check_stop_sequences(request.stop_sequences.as_deref().unwrap_or_default())?;
+        for (index, tool) in request.tools.iter().flatten().enumerate() {
+            let is_client_tool = tool
+                .tool_type
+                .as_deref()
+                .is_none_or(|tool_type| Self::LIST_CLIENT_TOOL_TYPES.contains(&tool_type));
+            if !is_client_tool {
+                continue;
+            }
+            if !Self::is_tool_name(&tool.name) {
+                return Err(format!(
+                    "tools.{index}.name: must start with a letter and contain only letters, \
+                     digits, '_' or '-' (at most 128 characters), got '{}'.",
+                    tool.name
+                ));
+            }
+            let schema_type = tool
+                .input_schema
+                .as_ref()
+                .and_then(|schema| schema.get("type"))
+                .and_then(serde_json::Value::as_str);
+            if schema_type != Some("object") {
+                return Err(format!(
+                    "tools.{index}.input_schema.type: Input should be 'object'."
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The refusal of a request that forces tool use while thinking is on,
+    /// which Kimi-K3.1-Pro cannot honour.
+    pub(crate) fn forced_tool_refusal(request: &AnthropicCreateMessageRequest) -> Option<String> {
+        let is_thinking_disabled = request
+            .thinking
+            .as_ref()
+            .is_some_and(|thinking| thinking.thinking_type == "disabled");
+        let is_tool_forced = match &request.tool_choice {
+            Some(AnthropicToolChoice::Simple(simple)) => matches!(
+                simple.choice_type,
+                AnthropicToolChoiceMode::Any | AnthropicToolChoiceMode::Tool
+            ),
+            Some(AnthropicToolChoice::Named(named)) => matches!(
+                named.choice_type,
+                AnthropicToolChoiceMode::Any | AnthropicToolChoiceMode::Tool
+            ),
+            None => false,
+        };
+        (is_tool_forced && !is_thinking_disabled)
+            .then(|| "Thinking may not be enabled when tool_choice forces tool use.".to_string())
+    }
+
+    fn check_stop_sequences(list_stops: &[String]) -> Result<(), String> {
+        if list_stops.len() > Self::MAX_STOP_SEQUENCES {
+            return Err(format!(
+                "stop_sequences: at most 5 stop sequences are allowed, got {}.",
+                list_stops.len()
+            ));
+        }
+        if let Some(stop) = list_stops
+            .iter()
+            .find(|stop| stop.len() > Self::MAX_STOP_SEQUENCE_BYTES)
+        {
+            return Err(format!(
+                "stop_sequences: each stop sequence may be at most 32 UTF-8 bytes, got {}.",
+                stop.len()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a tool name matches `^[A-Za-z][A-Za-z0-9_-]*$`; the
+    /// 128-character limit is checked with the other protocols' tools.
+    fn is_tool_name(name: &str) -> bool {
+        let mut chars = name.chars();
+        chars
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+}
+
+/// A Messages request's `output_config.effort`, carried to the chat request as
+/// the reasoning effort the chat template reads.
+#[derive(Debug, PartialEq)]
+pub(crate) struct MessagesEffort {
+    effort: String,
+    is_thinking_enabled: bool,
+}
+
+impl MessagesEffort {
+    /// The efforts Kimi-K3.1-Pro accepts.
+    const LIST_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    /// The effort that turns thinking off.
+    const EFFORT_NONE: &str = "none";
+    /// Template arguments that turn thinking off in every dialect.
+    const LIST_THINKING_OFF_ARGS: [(&str, bool); 2] =
+        [("enable_thinking", false), ("thinking", false)];
+
+    /// The effort a request states, if any.
+    ///
+    /// # Errors
+    ///
+    /// The client-facing message for an effort outside [`Self::LIST_EFFORTS`].
+    pub(crate) fn of(request: &AnthropicCreateMessageRequest) -> Result<Option<Self>, String> {
+        let Some(effort) = request
+            .output_config
+            .as_ref()
+            .and_then(|config| config.get("effort"))
+            .filter(|effort| !effort.is_null())
+        else {
+            return Ok(None);
+        };
+        let stated = effort
+            .as_str()
+            .map_or_else(|| effort.to_string(), str::to_string);
+        if !effort.is_string() || !Self::LIST_EFFORTS.contains(&stated.as_str()) {
+            return Err(format!(
+                "output_config.effort: Kimi-K3.1-Pro supports 'none', 'minimal', 'low', \
+                 'medium', 'high', 'xhigh', 'max' (default 'max'). Got '{stated}'."
+            ));
+        }
+        let is_thinking_enabled = request
+            .thinking
+            .as_ref()
+            .is_some_and(|thinking| thinking.thinking_type == "enabled");
+        Ok(Some(Self {
+            effort: stated,
+            is_thinking_enabled,
+        }))
+    }
+
+    /// Put the effort into the chat request's template arguments: `none`
+    /// without thinking enabled turns thinking off, any other effort becomes
+    /// `reasoning_effort`.
+    pub(crate) fn apply(self, request: &mut NvCreateChatCompletionRequest) {
+        let args = request
+            .chat_template_args
+            .get_or_insert_with(Default::default);
+        if self.effort == Self::EFFORT_NONE && !self.is_thinking_enabled {
+            args.remove("reasoning_effort");
+            for (key, value) in Self::LIST_THINKING_OFF_ARGS {
+                args.insert(key.to_string(), serde_json::Value::Bool(value));
+            }
+            args.insert(
+                "thinking_mode".to_string(),
+                serde_json::Value::String("disabled".to_string()),
+            );
+            return;
+        }
+        args.insert(
+            "reasoning_effort".to_string(),
+            serde_json::Value::String(self.effort),
+        );
+    }
+}
+
 fn apply_anthropic_template_args(
     request: &mut NvCreateChatCompletionRequest,
     prompt_injected_reasoning: bool,
@@ -1561,7 +1901,7 @@ fn anthropic_error_type_for_class(class: ErrorClass) -> &'static str {
     }
 }
 
-fn anthropic_error_type_for_status(status: StatusCode, fallback: &str) -> &str {
+pub(crate) fn anthropic_error_type_for_status(status: StatusCode, fallback: &str) -> &str {
     match status.as_u16() {
         400 => "invalid_request_error",
         401 => "authentication_error",
@@ -1629,6 +1969,159 @@ pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn effort_of(extra: serde_json::Value) -> Result<Option<MessagesEffort>, String> {
+        let mut value = serde_json::json!({
+            "model": "kimi-k3.1-pro",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        if let (Some(map), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+            map.extend(extra.clone());
+        }
+        let request: AnthropicCreateMessageRequest =
+            serde_json::from_value(value).expect("messages request");
+        MessagesEffort::of(&request)
+    }
+
+    fn chat_args(effort: MessagesEffort) -> std::collections::HashMap<String, serde_json::Value> {
+        let mut request: NvCreateChatCompletionRequest =
+            serde_json::from_value(serde_json::json!({
+                "model": "kimi-k3.1-pro",
+                "messages": [{"role": "user", "content": "hi"}],
+                "chat_template_args": {"enable_thinking": true},
+            }))
+            .expect("chat request");
+        effort.apply(&mut request);
+        request.chat_template_args.unwrap_or_default()
+    }
+
+    #[test]
+    fn messages_entrance_checks() {
+        let check = |extra: serde_json::Value| {
+            let mut value = serde_json::json!({
+                "model": "kimi-k3.1-pro",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            });
+            if let (Some(map), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+                map.extend(extra.clone());
+            }
+            let request: AnthropicCreateMessageRequest =
+                serde_json::from_value(value).expect("messages request");
+            MessagesEntrance::check(&request)
+        };
+        let schema = serde_json::json!({"type": "object", "properties": {}});
+        assert_eq!(check(serde_json::json!({})), Ok(()));
+        assert_eq!(
+            check(serde_json::json!({"tools": [{"name": "get_weather", "input_schema": schema}]})),
+            Ok(())
+        );
+        assert_eq!(
+            check(serde_json::json!({"stop_sequences": ["a", "b", "c", "d", "e", "f"]})),
+            Err("stop_sequences: at most 5 stop sequences are allowed, got 6.".to_string())
+        );
+        assert_eq!(
+            check(serde_json::json!({"stop_sequences": ["x".repeat(33)]})),
+            Err(
+                "stop_sequences: each stop sequence may be at most 32 UTF-8 bytes, got 33."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            check(serde_json::json!({"tools": [{"name": "9lives", "input_schema": schema}]})),
+            Err(
+                "tools.0.name: must start with a letter and contain only letters, digits, '_' \
+                 or '-' (at most 128 characters), got '9lives'."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            check(serde_json::json!({"tools": [{"name": "f", "input_schema": {"type": "array"}}]})),
+            Err("tools.0.input_schema.type: Input should be 'object'.".to_string())
+        );
+        let refusal = |extra: serde_json::Value| {
+            let mut value = serde_json::json!({
+                "model": "kimi-k3.1-pro",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"name": "f", "input_schema": schema}],
+            });
+            if let (Some(map), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+                map.extend(extra.clone());
+            }
+            let request: AnthropicCreateMessageRequest =
+                serde_json::from_value(value).expect("messages request");
+            MessagesEntrance::forced_tool_refusal(&request)
+        };
+        assert_eq!(
+            refusal(serde_json::json!({"tool_choice": {"type": "any"}})),
+            Some("Thinking may not be enabled when tool_choice forces tool use.".to_string())
+        );
+        assert_eq!(
+            refusal(serde_json::json!({"tool_choice": {"type": "auto"}})),
+            None
+        );
+        assert_eq!(
+            refusal(serde_json::json!({
+                "tool_choice": {"type": "tool", "name": "f"},
+                "thinking": {"type": "disabled"},
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn messages_effort_becomes_reasoning_effort() {
+        assert_eq!(effort_of(serde_json::json!({})), Ok(None));
+        let effort = effort_of(serde_json::json!({"output_config": {"effort": "low"}}))
+            .expect("valid effort")
+            .expect("stated effort");
+        let args = chat_args(effort);
+        assert_eq!(
+            args.get("reasoning_effort"),
+            Some(&serde_json::json!("low"))
+        );
+        assert_eq!(args.get("enable_thinking"), Some(&serde_json::json!(true)));
+    }
+
+    #[test]
+    fn messages_effort_none_turns_thinking_off_unless_enabled() {
+        let effort = effort_of(serde_json::json!({"output_config": {"effort": "none"}}))
+            .expect("valid effort")
+            .expect("stated effort");
+        let args = chat_args(effort);
+        assert_eq!(args.get("reasoning_effort"), None);
+        assert_eq!(args.get("enable_thinking"), Some(&serde_json::json!(false)));
+        assert_eq!(args.get("thinking"), Some(&serde_json::json!(false)));
+        assert_eq!(
+            args.get("thinking_mode"),
+            Some(&serde_json::json!("disabled"))
+        );
+        let effort = effort_of(serde_json::json!({
+            "output_config": {"effort": "none"},
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+        }))
+        .expect("valid effort")
+        .expect("stated effort");
+        let args = chat_args(effort);
+        assert_eq!(
+            args.get("reasoning_effort"),
+            Some(&serde_json::json!("none"))
+        );
+    }
+
+    #[test]
+    fn messages_effort_outside_the_list_is_refused() {
+        let message = effort_of(serde_json::json!({"output_config": {"effort": "turbo"}}))
+            .expect_err("unknown effort");
+        assert_eq!(
+            message,
+            "output_config.effort: Kimi-K3.1-Pro supports 'none', 'minimal', 'low', 'medium', \
+             'high', 'xhigh', 'max' (default 'max'). Got 'turbo'."
+        );
+        assert!(effort_of(serde_json::json!({"output_config": {"effort": 3}})).is_err());
+    }
     use crate::protocols::common::extensions::parse_nvext;
 
     fn request_with_nvext() -> AnthropicCreateMessageRequest {
