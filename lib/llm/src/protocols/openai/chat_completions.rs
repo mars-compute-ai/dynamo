@@ -296,6 +296,7 @@ fn set_thinking(args: &mut HashMap<String, serde_json::Value>, on: bool) {
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum OpenAiThinkingMode {
     Enabled,
     Disabled,
@@ -303,6 +304,13 @@ enum OpenAiThinkingMode {
 }
 
 fn openai_thinking_mode(value: &serde_json::Value) -> anyhow::Result<Option<OpenAiThinkingMode>> {
+    openai_thinking_mode_with(value, *crate::frontend_config::THINKING_TYPE_DEFAULT_ENABLED)
+}
+
+fn openai_thinking_mode_with(
+    value: &serde_json::Value,
+    type_default_enabled: bool,
+) -> anyhow::Result<Option<OpenAiThinkingMode>> {
     if let Some(enabled) = value.as_bool() {
         return Ok(Some(if enabled {
             OpenAiThinkingMode::Enabled
@@ -317,6 +325,9 @@ fn openai_thinking_mode(value: &serde_json::Value) -> anyhow::Result<Option<Open
         );
     };
     let Some(thinking_type) = thinking_object.get("type").and_then(|v| v.as_str()) else {
+        if type_default_enabled && thinking_object.get("type").is_none_or(|v| v.is_null()) {
+            return Ok(Some(OpenAiThinkingMode::Enabled));
+        }
         anyhow::bail!("`thinking.type` must be `enabled`, `disabled`, or `adaptive`");
     };
     match thinking_type {
@@ -894,6 +905,21 @@ mod tests {
     };
     use dynamo_protocols::types::{ChatCompletionTool, ChatCompletionToolType, FunctionObject};
     use serde_json::json;
+
+    #[test]
+    fn thinking_without_type_is_enabled_only_when_configured() {
+        let thinking = json!({"keep": "all"});
+        assert!(openai_thinking_mode_with(&thinking, false).is_err());
+        assert_eq!(
+            openai_thinking_mode_with(&thinking, true).unwrap(),
+            Some(OpenAiThinkingMode::Enabled)
+        );
+        assert!(openai_thinking_mode_with(&json!({"type": "sometimes"}), true).is_err());
+        assert_eq!(
+            openai_thinking_mode_with(&json!({"type": "disabled"}), true).unwrap(),
+            Some(OpenAiThinkingMode::Disabled)
+        );
+    }
 
     #[test]
     fn test_validate_custom_tools_respects_supported_locations() {

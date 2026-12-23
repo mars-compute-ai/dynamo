@@ -29,6 +29,10 @@ pub(crate) static DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION: LazyLock<bool> =
 pub(crate) static ACCEPT_RAW_HISTORY_TOOL_ARGUMENTS: LazyLock<bool> =
     LazyLock::new(|| env_is_truthy(env_llm::DYN_ACCEPT_RAW_HISTORY_TOOL_ARGUMENTS));
 
+/// Process-wide policy: a Chat `thinking` object without `type` means `enabled`.
+pub(crate) static THINKING_TYPE_DEFAULT_ENABLED: LazyLock<bool> =
+    LazyLock::new(|| env_is_truthy(env_llm::DYN_THINKING_TYPE_DEFAULT_ENABLED));
+
 /// Metrics naming controls for frontend-owned services.
 ///
 /// Contains the optional metric name prefix resolved from `--metrics-prefix` or
