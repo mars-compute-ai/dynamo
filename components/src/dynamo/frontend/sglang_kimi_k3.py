@@ -41,6 +41,8 @@ class KimiK3Request:
     }
     # The HTTP layer parses sampling values as 32-bit floats (0.95 arrives as 0.949999988...)
     FIXED_VALUE_REL_TOL = 1e-6
+    # the customer contract's input limit, as the front enforced it (INPUT_TOKENS_MAX)
+    INPUT_TOKENS_MAX = 1048570
     THINKING_OFF_TEMPERATURE_MIN = 0
     THINKING_OFF_TEMPERATURE_MAX = 1
     TOP_P_DEFAULT = 0.95
@@ -332,8 +334,9 @@ class KimiK3Request:
         if all(request.get(key) is None for key in cls.LIST_CAP_KEYS):
             request["max_tokens"] = cls.MAX_TOKENS_DEFAULT
 
-    @staticmethod
+    @classmethod
     def fit_output_cap(
+        cls,
         num_prompt_tokens: int,
         max_tokens: int | None,
         window: int,
@@ -353,12 +356,14 @@ class KimiK3Request:
             the cap to generate with
 
         Raises:
-            InvalidArgument: the prompt leaves no room, or the cap is above the window
+            InvalidArgument: the prompt is past the input limit or leaves no room, or the cap is above
+                the window
         """
         room = window - num_prompt_tokens - 1
-        if room < 1:
+        limit = min(cls.INPUT_TOKENS_MAX, window - 2)
+        if num_prompt_tokens > limit:
             raise InvalidArgument(
-                f"This model's maximum input length is {window - 1} tokens. However, your "
+                f"This model's maximum input length is {limit} tokens. However, your "
                 f"messages resulted in {num_prompt_tokens} tokens. Please reduce the length of "
                 "the messages."
             )

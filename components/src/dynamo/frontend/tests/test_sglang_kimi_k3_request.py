@@ -249,6 +249,35 @@ def test_output_cap_that_cannot_fit_is_refused(num_prompt_tokens, max_tokens, me
         )
 
 
+CONTRACT_WINDOW = 1048576
+
+
+@pytest.mark.parametrize(
+    ("num_prompt_tokens", "is_refused"),
+    [
+        (1048570, False),
+        (1048571, True),
+    ],
+)
+def test_input_past_the_contract_limit_is_refused(num_prompt_tokens, is_refused):
+    if not is_refused:
+        assert (
+            KimiK3Request.fit_output_cap(
+                num_prompt_tokens=num_prompt_tokens,
+                max_tokens=None,
+                window=CONTRACT_WINDOW,
+            )
+            is None
+        )
+        return
+    with pytest.raises(InvalidArgument, match="maximum input length is 1048570 tokens"):
+        KimiK3Request.fit_output_cap(
+            num_prompt_tokens=num_prompt_tokens,
+            max_tokens=None,
+            window=CONTRACT_WINDOW,
+        )
+
+
 LIST_T1_TAIL = [163587, 39964, 163589, 163588, 39964, 163589, 163587, 12092, 163589]
 
 
