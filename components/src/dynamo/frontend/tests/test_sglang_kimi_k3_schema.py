@@ -87,12 +87,19 @@ def test_request_schemas_are_canonicalized() -> None:
     unique_list = {"type": "array", "items": {"type": "string"}, "uniqueItems": True}
     request = {
         "messages": [
-            {"role": "system", "content": "", "tools": [tool({"type": "object", "properties": {"b": impossible}}, "s")]},
+            {
+                "role": "system",
+                "content": "",
+                "tools": [tool({"type": "object", "properties": {"b": impossible}}, "s")],
+            },
         ],
         "tools": [tool({"type": "object", "properties": {"a": impossible}})],
         "response_format": {
             "type": "json_schema",
-            "json_schema": {"name": "x", "schema": {"type": "object", "properties": {"l": unique_list}}},
+            "json_schema": {
+                "name": "x",
+                "schema": {"type": "object", "properties": {"l": unique_list}},
+            },
         },
     }
     KimiK3Request.canonicalize_schemas(request)

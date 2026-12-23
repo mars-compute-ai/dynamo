@@ -42,7 +42,11 @@ class KimiK3Request:
     THINKING_OFF_TEMPERATURE_MAX = 1
     TOP_P_DEFAULT = 0.95
     TOOL_CALL_ID_HEX_BYTES = 4
-    MAP_THINKING_OFF_KWARGS = {"thinking": False, "enable_thinking": False, "thinking_mode": "disabled"}
+    MAP_THINKING_OFF_KWARGS = {
+        "thinking": False,
+        "enable_thinking": False,
+        "thinking_mode": "disabled",
+    }
     TOOL_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,127}$")
     TOOL_NAME_RULE = (
         "must start with a letter and contain only letters, digits, '_' or '-' "
@@ -461,9 +465,7 @@ class KimiK3Usage:
         prompt_tokens = usage.get("prompt_tokens")
         if isinstance(prompt_tokens, int) and self.num_unbilled:
             billed["prompt_tokens"] = max(0, prompt_tokens - self.num_unbilled)
-            billed["total_tokens"] = billed["prompt_tokens"] + (
-                usage.get("completion_tokens") or 0
-            )
+            billed["total_tokens"] = billed["prompt_tokens"] + (usage.get("completion_tokens") or 0)
         details = usage.get("prompt_tokens_details")
         details = dict(details) if isinstance(details, dict) else {}
         for key in self.LIST_DETAIL_KEYS:

@@ -329,7 +329,10 @@ def test_usage_bills_the_prompt_without_stub_and_empty_think_block(tokenizer):
         tokenizer,
         request,
         "Hello<|close|>response<|sep|><|close|>message<|sep|>",
-        map_usage={"prompt_tokens": num_prompt, "prompt_tokens_details": {"cached_tokens": num_prompt}},
+        map_usage={
+            "prompt_tokens": num_prompt,
+            "prompt_tokens_details": {"cached_tokens": num_prompt},
+        },
     )
     usage = list_chunks[-1]["usage"]
     assert usage["prompt_tokens"] == num_prompt - 9
@@ -480,23 +483,31 @@ WEATHER_CALL_OUTPUT = (
 def test_tool_call_ids_take_the_kimi_form(tokenizer, num_history_calls):
     list_messages = [{"role": "user", "content": "Weather in Paris?"}]
     if num_history_calls:
-        list_messages += [
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": f"get_weather_{index}_00000000",
-                        "type": "function",
-                        "function": {"name": "get_weather", "arguments": '{"city": "Oslo"}'},
-                    }
-                    for index in range(num_history_calls)
-                ],
-            },
-        ] + [
-            {"role": "tool", "tool_call_id": f"get_weather_{index}_00000000", "content": "sunny"}
-            for index in range(num_history_calls)
-        ] + [{"role": "user", "content": "And Paris?"}]
+        list_messages += (
+            [
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": f"get_weather_{index}_00000000",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": '{"city": "Oslo"}'},
+                        }
+                        for index in range(num_history_calls)
+                    ],
+                },
+            ]
+            + [
+                {
+                    "role": "tool",
+                    "tool_call_id": f"get_weather_{index}_00000000",
+                    "content": "sunny",
+                }
+                for index in range(num_history_calls)
+            ]
+            + [{"role": "user", "content": "And Paris?"}]
+        )
     request = chat(messages=list_messages, tools=[weather_tool()], tool_choice="auto")
     request.update(chat_template_args=dict(THINKING_OFF_ARGS))
     list_chunks, _ = serve(tokenizer, request, WEATHER_CALL_OUTPUT)
@@ -564,7 +575,9 @@ def test_stop_strings_match_the_answer_only(tokenizer):
         "<|close|>response<|sep|>",
     )
     list_deltas = [chunk["choices"][0]["delta"] for chunk in list_chunks if chunk["choices"]]
-    assert "".join(d.get("reasoning_content") or "" for d in list_deltas) == "I might say STOP here."
+    assert (
+        "".join(d.get("reasoning_content") or "" for d in list_deltas) == "I might say STOP here."
+    )
     assert "".join(d.get("content") or "" for d in list_deltas) == "Go on. "
     assert routed_engine.requests[0]["stop_conditions"]["stop"] == []
 
@@ -579,7 +592,9 @@ def test_stop_strings_match_the_answer_only_in_any_batch(tokenizer, batch_tokens
         batch_tokens=batch_tokens,
     )
     list_deltas = [chunk["choices"][0]["delta"] for chunk in list_chunks if chunk["choices"]]
-    assert "".join(d.get("reasoning_content") or "" for d in list_deltas) == "I might say STOP here."
+    assert (
+        "".join(d.get("reasoning_content") or "" for d in list_deltas) == "I might say STOP here."
+    )
     assert "".join(d.get("content") or "" for d in list_deltas) == "Go on. "
     assert list_chunks[-1]["choices"][0]["finish_reason"] == "stop"
 
