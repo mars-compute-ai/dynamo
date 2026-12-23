@@ -119,7 +119,8 @@ class FakeContext:
 @pytest.mark.parametrize(
     "map_fields",
     [
-        {"temperature": 0.5},
+        {"temperature": 1.1},
+        {"temperature": -0.1},
         {"top_p": 0.5},
         {"n": 2},
         {"presence_penalty": 1},
@@ -149,6 +150,19 @@ def test_chat_sampling_within_the_vendor_rule_passes(map_fields):
     KimiK3Request().adapt(chat(**map_fields))
 
 
+def test_thinking_temperature_in_range_passes_and_samples_at_one():
+    request = chat(temperature=0.6)
+    KimiK3Request().adapt(request)
+    assert request["temperature"] == 1.0
+
+
+def test_mc08_sampling_mode_holds_thinking_temperature_at_one(monkeypatch):
+    monkeypatch.setenv(KimiK3Request.SAMPLING_MODE_ENV, KimiK3Request.SAMPLING_MODE_MC08)
+    with pytest.raises(InvalidArgument, match="'temperature' is fixed to 1.0"):
+        KimiK3Request().adapt(chat(temperature=0.5))
+    KimiK3Request().adapt(chat(temperature=1.0))
+
+
 def test_messages_sampling_is_not_held_to_the_chat_rule():
     KimiK3Request().adapt(
         chat(temperature=0.5),
@@ -172,9 +186,9 @@ def test_processor_refuses_before_preprocessing(tokenizer):
     processor.kimi_k3_request = KimiK3Request()
 
     async def first_item() -> None:
-        await processor.generator(chat(temperature=0.5), context=None).__anext__()
+        await processor.generator(chat(temperature=1.5), context=None).__anext__()
 
-    with pytest.raises(InvalidArgument, match="'temperature' is fixed to 1.0"):
+    with pytest.raises(InvalidArgument, match="'temperature' must be in"):
         asyncio.run(first_item())
 
 
@@ -668,3 +682,4 @@ def test_adapting_leaves_template_arguments_alone_when_none_are_needed():
     KimiK3Request().adapt(request)
     assert "chat_template_kwargs" not in request
     assert "chat_template_args" not in request
+
