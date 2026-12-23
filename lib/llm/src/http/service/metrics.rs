@@ -3108,9 +3108,23 @@ pub fn process_chat_response_using_event_converter_and_observe_metrics(
 
     // Route reasoning at the SSE boundary. Internal representation stays
     // `reasoning_content`.
+    let map_internal = annotated
+        .data
+        .as_mut()
+        .and_then(crate::protocols::openai::internal_content::InternalContent::take);
     let annotated =
         annotated.map_data(|response| Ok(RoutedReasoning::new(response, reasoning_field)));
-    annotated_to_sse_event(annotated)
+    match map_internal {
+        None => annotated_to_sse_event(annotated),
+        Some(map_internal) => annotated_to_sse_event(annotated.map_data(|response| {
+            let mut chunk = serde_json::to_value(&response).map_err(|error| error.to_string())?;
+            crate::protocols::openai::internal_content::InternalContent::restore(
+                &mut chunk,
+                map_internal,
+            );
+            Ok(chunk)
+        })),
+    }
 }
 
 /// Create a new router with optional DRT metrics integration.

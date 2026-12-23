@@ -23,6 +23,7 @@ pub mod completions;
 pub(crate) mod delta_common;
 pub mod embeddings;
 pub mod images;
+pub mod internal_content;
 #[cfg(test)]
 mod media_fixtures;
 #[cfg(test)]

@@ -77,6 +77,7 @@ use crate::protocols::openai::chat_completions::{
     allowed_tools::{AllowedToolsRequest, ToolAllowlist},
     tool_call_merge::{ToolCallMergeOutcome, merge_tool_call_chunk},
 };
+use crate::protocols::openai::internal_content::InternalContent;
 use crate::protocols::openai::{
     MediaDelivery, ParsingOptions,
     audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
@@ -2829,6 +2830,9 @@ async fn handler_chat_completions(
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
     attach_derived_session_affinity(&mut request, SessionApi::Chat, &body);
     RequestProtocol::Chat.mark(&mut request);
+    if InternalContent::is_requested(&body) {
+        request.insert(InternalContent::CONTEXT_KEY, true);
+    }
     if let Some(captured) = crate::request_trace::payload::capture_http_headers(&headers) {
         request.insert(
             crate::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,

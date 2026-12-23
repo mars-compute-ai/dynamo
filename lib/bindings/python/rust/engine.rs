@@ -4,6 +4,7 @@
 use dynamo_llm::protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
+use dynamo_llm::protocols::openai::internal_content::InternalContent;
 
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -11,7 +12,7 @@ use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Error, Result};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyModule};
+use pyo3::types::{PyDict, PyList, PyModule};
 use pyo3::{PyAny, PyErr};
 use pyo3_async_runtimes::TaskLocals;
 use pythonize::{depythonize, pythonize};
@@ -259,6 +260,11 @@ impl
         request: SingleIn<NvCreateChatCompletionRequest>,
     ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
         let runtime_config = self.runtime_config.clone();
+        let is_internal_content_requested = request
+            .get_optional::<bool>(InternalContent::CONTEXT_KEY)
+            .ok()
+            .flatten()
+            .is_some_and(|is_requested| *is_requested);
         generate_python_stream(
             &self.engine,
             request,
@@ -266,6 +272,9 @@ impl
                 // Ordinary Chat Completions retain direct typed serialization.
                 if request.responses_tools.is_none() {
                     let object = pythonize(py, &request)?;
+                    if is_internal_content_requested {
+                        PythonInternalContent::request(object.downcast::<PyDict>()?)?;
+                    }
                     // Named passthrough fields (`stop_token_ids`, ...) are not
                     // serialized with the request; add them at the top level, as
                     // the client sent them.
@@ -286,6 +295,79 @@ impl
             buffered_typed_response_stream::<NvCreateChatCompletionStreamResponse>,
         )
         .await
+    }
+}
+
+/// The Python side of the [`InternalContent`] carrier.
+struct PythonInternalContent;
+
+impl PythonInternalContent {
+    /// Write `stream_options.include_internal_content: true` into a chat
+    /// processor's request, which the typed stream options drop.
+    fn request(dict: &Bound<'_, PyDict>) -> PyResult<()> {
+        let py = dict.py();
+        let options = match dict.get_item(InternalContent::STREAM_OPTIONS)? {
+            Some(options) if options.is_instance_of::<PyDict>() => {
+                options.downcast_into::<PyDict>()?
+            }
+            _ => {
+                let options = PyDict::new(py);
+                dict.set_item(InternalContent::STREAM_OPTIONS, &options)?;
+                options
+            }
+        };
+        options.set_item(InternalContent::STREAM_OPTION, true)
+    }
+
+    /// Move each choice's `internal_content` of a chunk the chat processor
+    /// yielded into the chunk's `nvext`, keyed by choice index, so the typed
+    /// chunk keeps it; see [`InternalContent::stash`].
+    fn stash(bound: &Bound<'_, PyAny>, is_envelope: bool) -> PyResult<()> {
+        let py = bound.py();
+        let Ok(dict) = bound.downcast::<PyDict>() else {
+            return Ok(());
+        };
+        let chunk = if is_envelope {
+            match dict.get_item("data")? {
+                Some(data) if data.is_instance_of::<PyDict>() => data.downcast_into::<PyDict>()?,
+                _ => return Ok(()),
+            }
+        } else {
+            dict.clone()
+        };
+        let Some(choices) = chunk.get_item("choices")? else {
+            return Ok(());
+        };
+        let Ok(list_choices) = choices.downcast::<PyList>() else {
+            return Ok(());
+        };
+        let map_by_index = PyDict::new(py);
+        for choice in list_choices.iter() {
+            let Ok(choice) = choice.downcast::<PyDict>() else {
+                continue;
+            };
+            let Some(internal) = choice.get_item(InternalContent::FIELD)? else {
+                continue;
+            };
+            choice.del_item(InternalContent::FIELD)?;
+            let index = match choice.get_item("index")? {
+                Some(index) => index.str()?.to_string(),
+                None => "0".to_string(),
+            };
+            map_by_index.set_item(index, internal)?;
+        }
+        if map_by_index.is_empty() {
+            return Ok(());
+        }
+        let nvext = match chunk.get_item("nvext")? {
+            Some(nvext) if nvext.is_instance_of::<PyDict>() => nvext.downcast_into::<PyDict>()?,
+            _ => {
+                let nvext = PyDict::new(py);
+                chunk.set_item("nvext", &nvext)?;
+                nvext
+            }
+        };
+        nvext.set_item(InternalContent::FIELD, map_by_index)
     }
 }
 
@@ -516,6 +598,7 @@ where
         .and_then(|v| v.is_truthy().ok())
         .unwrap_or(false);
 
+    PythonInternalContent::stash(bound, is_envelope)?;
     if is_envelope {
         depythonize::<Annotated<Resp>>(bound)
     } else {
