@@ -29,6 +29,7 @@ from dynamo.common.utils.guided_json import admits_only_empty_object
 from dynamo.llm.exceptions import InvalidArgument
 
 from .responses_history import responses_history_recipients, responses_tools_request
+from .sglang_kimi_k3 import KimiK3Request
 from .sglang_prompt_renderer import (
     KimiK3PromptRenderer,
     PromptRenderer,
@@ -1005,6 +1006,11 @@ def _tool_call_id_for_parser(
     can instead reflect the tool-definition position, so it is not safe
     to read here directly.
     """
+    if parser_name == "kimi_k3":
+        return KimiK3Request.tool_call_id(
+            name=name or "",
+            index=history_tool_calls_count + index,
+        )
     if parser_name != "kimi_k2":
         return _random_call_id()
     return f"functions.{name or ''}:{history_tool_calls_count + index}"

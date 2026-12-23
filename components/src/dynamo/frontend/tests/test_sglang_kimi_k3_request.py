@@ -439,3 +439,50 @@ def test_assistant_without_partial_is_not_continued(tokenizer):
     text = prompt_text(tokenizer, request)
     assert "continue_final_message" not in request
     assert text.endswith("<|open|>think<|sep|>")
+
+
+KIMI_CALL_ID_PATTERN = re.compile(r"^get_weather_(\d+)_[0-9a-f]{8}$")
+WEATHER_CALL_OUTPUT = (
+    "I'll check.<|close|>response<|sep|>"
+    "<|open|>tools<|sep|>"
+    '<|open|>call tool="get_weather" index="1"<|sep|>'
+    '<|open|>argument key="city" type="string"<|sep|>Paris<|close|>argument<|sep|>'
+    "<|close|>call<|sep|>"
+    "<|close|>tools<|sep|>"
+)
+
+
+@pytest.mark.parametrize("num_history_calls", [0, 2])
+def test_tool_call_ids_take_the_kimi_form(tokenizer, num_history_calls):
+    list_messages = [{"role": "user", "content": "Weather in Paris?"}]
+    if num_history_calls:
+        list_messages += [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"get_weather_{index}_00000000",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city": "Oslo"}'},
+                    }
+                    for index in range(num_history_calls)
+                ],
+            },
+        ] + [
+            {"role": "tool", "tool_call_id": f"get_weather_{index}_00000000", "content": "sunny"}
+            for index in range(num_history_calls)
+        ] + [{"role": "user", "content": "And Paris?"}]
+    request = chat(messages=list_messages, tools=[weather_tool()], tool_choice="auto")
+    request.update(chat_template_args=dict(THINKING_OFF_ARGS))
+    list_chunks, _ = serve(tokenizer, request, WEATHER_CALL_OUTPUT)
+    list_ids = [
+        call["id"]
+        for chunk in list_chunks
+        for choice in chunk["choices"]
+        for call in (choice.get("delta") or {}).get("tool_calls") or []
+        if call.get("id")
+    ]
+    assert len(list_ids) == 1
+    match = KIMI_CALL_ID_PATTERN.match(list_ids[0])
+    assert match and int(match.group(1)) == num_history_calls

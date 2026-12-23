@@ -1,4 +1,5 @@
 import re
+import secrets
 from typing import Any
 from dynamo.llm.exceptions import InvalidArgument
 
@@ -40,6 +41,7 @@ class KimiK3Request:
     THINKING_OFF_TEMPERATURE_MIN = 0
     THINKING_OFF_TEMPERATURE_MAX = 1
     TOP_P_DEFAULT = 0.95
+    TOOL_CALL_ID_HEX_BYTES = 4
     MAP_THINKING_OFF_KWARGS = {"thinking": False, "enable_thinking": False, "thinking_mode": "disabled"}
     TOOL_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,127}$")
     TOOL_NAME_RULE = (
@@ -220,6 +222,23 @@ class KimiK3Request:
                 )
             list_names.append(name)
         return list_names
+
+    @classmethod
+    def tool_call_id(
+        cls,
+        name: str,
+        index: int,
+    ) -> str:
+        """A Kimi tool-call id: function name, index across the conversation, 8 hex digits (MC-27).
+
+        Args:
+            name: the function name
+            index: the call's index across the conversation (history calls plus this answer's)
+
+        Returns:
+            the id, e.g. get_weather_2_1a2b3c4d
+        """
+        return f"{name}_{index}_{secrets.token_hex(cls.TOOL_CALL_ID_HEX_BYTES)}"
 
     @staticmethod
     def drop_reasoning(choice: dict[str, Any] | None) -> None:
