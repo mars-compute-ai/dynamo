@@ -10,6 +10,12 @@ import re
 from typing import Any, Protocol
 
 from jinja2.exceptions import TemplateError
+from sglang.srt.entrypoints.openai.serving_kimi_k3 import (
+    KIMI_K3_IMAGE_SLOT,
+    KIMI_K3_VIDEO_SLOT,
+    neutralize_kimi_k3_image_placeholder,
+    neutralize_kimi_k3_image_placeholder_value,
+)
 from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
     process_content_for_template_format,
@@ -232,9 +238,73 @@ def _normalize_kimi_k3_messages(
 
 
 class KimiK3PromptRenderer:
+    SET_TEXT_PART_TYPES = frozenset({"text", "input_text"})
+    SET_IMAGE_PART_TYPES = frozenset({"image_url", "input_image"})
+    PART_TYPE_VIDEO = "video_url"
+    LIST_ASSISTANT_TEXT_KEYS = ("reasoning_content", "reasoning")
+
     def __init__(self, tokenizer: Any, *, isolate_tool_call_markers: bool = False):
         self._tokenizer = tokenizer
         self._isolate_tool_call_markers = isolate_tool_call_markers
+
+    @classmethod
+    def media_messages(
+        cls,
+        list_messages: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Messages as the K3 encoder takes them, with one prompt slot per image or video.
+
+        Mirrors SGLang's K3 encoding adapter: content parts stay a list, each image part becomes
+        an image_url part with an image slot and each video part an empty image_url part with a
+        video slot, and the literal image placeholder in text is neutralized. The input is not
+        changed.
+
+        Args:
+            list_messages: the request's messages
+
+        Returns:
+            the messages for the template, and the template's image_prompts in media order
+        """
+        list_slots: list[str] = []
+        list_out: list[dict[str, Any]] = []
+        for message in list_messages:
+            map_message = dict(message)
+            content = map_message.get("content")
+            if isinstance(content, list):
+                list_parts: list[dict[str, Any]] = []
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    part_type = part.get("type")
+                    if part_type in cls.SET_TEXT_PART_TYPES:
+                        list_parts.append(
+                            {
+                                "type": "text",
+                                "text": neutralize_kimi_k3_image_placeholder(part["text"]),
+                            }
+                        )
+                    elif part_type in cls.SET_IMAGE_PART_TYPES:
+                        image = part.get("image_url") or {}
+                        if isinstance(image, str):
+                            image = {"url": image, "detail": part.get("detail")}
+                        list_parts.append({"type": "image_url", "image_url": image})
+                        list_slots.append(KIMI_K3_IMAGE_SLOT)
+                    elif part_type == cls.PART_TYPE_VIDEO:
+                        list_parts.append({"type": "image_url", "image_url": {"url": ""}})
+                        list_slots.append(KIMI_K3_VIDEO_SLOT)
+                map_message["content"] = list_parts
+            elif isinstance(content, str):
+                map_message["content"] = neutralize_kimi_k3_image_placeholder(content)
+            elif content is None:
+                map_message["content"] = ""
+            if map_message.get("role") == "assistant":
+                for key in cls.LIST_ASSISTANT_TEXT_KEYS:
+                    if key in map_message:
+                        map_message[key] = neutralize_kimi_k3_image_placeholder_value(
+                            map_message[key],
+                        )
+            list_out.append(map_message)
+        return list_out, list_slots
 
     def render(
         self,
@@ -275,9 +345,11 @@ class KimiK3PromptRenderer:
         template_kwargs["tokenize"] = True
         template_kwargs["return_dict"] = False
 
-        template_messages = _normalize_kimi_k3_messages(
-            _normalize_messages_for_template(messages, self._tokenizer)
+        template_messages, list_image_prompts = self.media_messages(
+            _normalize_kimi_k3_messages(messages),
         )
+        if list_image_prompts:
+            template_kwargs["image_prompts"] = list_image_prompts
         try:
             rendered = self._tokenizer.apply_chat_template(
                 template_messages, **template_kwargs
