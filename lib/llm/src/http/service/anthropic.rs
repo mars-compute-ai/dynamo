@@ -1157,7 +1157,9 @@ impl EngineTokenCount {
     ///
     /// The engine's error answer, or a 500 when its answer states no usage.
     async fn count(self) -> Result<u32, Response> {
-        let message_request = Self::message_request(self.request)?;
+        let message_request = Self::message_request(self.request).map_err(|error| {
+            AnthropicHandlerError::validation(error.to_string()).into_response()
+        })?;
         let metadata = extract_metadata_from_http(&self.headers)
             .map_err(|err| AnthropicHandlerError::validation(err.to_string()).into_response())?;
         let mut request =
@@ -1218,7 +1220,7 @@ impl EngineTokenCount {
     /// The one-token Messages request with the count request's input.
     fn message_request(
         request: AnthropicCountTokensRequest,
-    ) -> Result<AnthropicCreateMessageRequest, Response> {
+    ) -> Result<AnthropicCreateMessageRequest, serde_json::Error> {
         let value = serde_json::json!({
             "model": request.model,
             "max_tokens": Self::MAX_TOKENS,

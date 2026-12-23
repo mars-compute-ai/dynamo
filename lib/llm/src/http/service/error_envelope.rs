@@ -275,7 +275,7 @@ impl ErrorEnvelope {
     }
 
     /// The OpenAI `error.type` of a status, given the type Dynamo stated, if any.
-    fn openai_type_for<'a>(status: StatusCode, stated_type: Option<&'a str>) -> &'a str {
+    fn openai_type_for(status: StatusCode, stated_type: Option<&str>) -> &str {
         match status {
             StatusCode::BAD_REQUEST => Self::OPENAI_TYPE_BAD_REQUEST,
             StatusCode::NOT_FOUND => Self::OPENAI_TYPE_NOT_FOUND,
