@@ -1284,28 +1284,32 @@ class SglangStreamingPostProcessor:
         return {tool.function.name for tool in self._sglang_tools}
 
     def _stream_tool_call_deltas(self, list_tool_calls: list[Any]) -> list[dict[str, Any]]:
-        """OpenAI tool_call deltas for the calls the streaming parser reported in one chunk."""
+        """OpenAI tool_call deltas for the calls the streaming parser reported in one chunk.
+
+        The chunk's items are already in the accumulated arguments, so a call whose header goes
+        out in this chunk carries only the arguments from before it; each item then adds its own.
+        """
         set_known_names = self._known_tool_names()
+        map_unsent = self._arguments_before_chunk(list_tool_calls)
         map_by_index: dict[int, dict[str, Any]] = {}
         for tool_call in list_tool_calls:
             tool_index = tool_call.tool_index
             name = self._tool_call_names.get(tool_index)
             if tool_index not in self._map_streamed_tool_args:
                 if not name or (set_known_names and name not in set_known_names):
+                    map_unsent[tool_index] += tool_call.parameters or ""
                     continue
                 self._tool_call_ids[tool_index] = self._tool_call_id(name, tool_index)
-                pending_arguments = "".join(self._tool_call_args.get(tool_index, []))
-                self._map_streamed_tool_args[tool_index] = pending_arguments
+                self._map_streamed_tool_args[tool_index] = map_unsent[tool_index]
                 map_by_index[tool_index] = {
                     "index": tool_index,
                     "id": self._tool_call_ids[tool_index],
                     "type": "function",
                     "function": {
                         "name": name,
-                        "arguments": pending_arguments,
+                        "arguments": map_unsent[tool_index],
                     },
                 }
-                continue
             if tool_call.parameters:
                 self._map_streamed_tool_args[tool_index] += tool_call.parameters
                 map_entry = map_by_index.setdefault(
@@ -1317,6 +1321,20 @@ class SglangStreamingPostProcessor:
                 )
                 map_entry["function"]["arguments"] += tool_call.parameters
         return [map_by_index[tool_index] for tool_index in sorted(map_by_index)]
+
+    def _arguments_before_chunk(self, list_tool_calls: list[Any]) -> dict[int, str]:
+        """Per call in the chunk, its accumulated arguments without the chunk's own items."""
+        map_chunk_arguments: dict[int, str] = {}
+        for tool_call in list_tool_calls:
+            map_chunk_arguments[tool_call.tool_index] = map_chunk_arguments.get(
+                tool_call.tool_index,
+                "",
+            ) + (tool_call.parameters or "")
+        map_before: dict[int, str] = {}
+        for tool_index, chunk_arguments in map_chunk_arguments.items():
+            full_arguments = "".join(self._tool_call_args.get(tool_index, []))
+            map_before[tool_index] = full_arguments[: len(full_arguments) - len(chunk_arguments)]
+        return map_before
 
     def _finish_streamed_tool_calls(self) -> list[dict[str, Any]]:
         """The part of the final tool calls that has not streamed yet; disagreements are logged."""

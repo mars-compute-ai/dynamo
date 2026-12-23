@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import pytest
 from sglang.srt.entrypoints.openai.protocol import Function as SglangFunction
 from sglang.srt.entrypoints.openai.protocol import Tool as SglangTool
@@ -144,3 +145,71 @@ def test_default_still_emits_the_call_whole_at_finish(tokenizer, monkeypatch):
         "arguments": MAP_ARGUMENTS,
     }
     assert list_choices[-1]["finish_reason"] == "tool_calls"
+
+
+SHORT_TOOLS = [
+    SglangTool(
+        type="function",
+        function=SglangFunction(
+            name="get_weather",
+            parameters={
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        ),
+    ),
+]
+SHORT_OUTPUT = (
+    "I'll check.<|close|>response<|sep|>"
+    "<|open|>tools<|sep|>"
+    '<|open|>call tool="get_weather" index="1"<|sep|>'
+    '<|open|>argument key="city" type="string"<|sep|>Paris<|close|>argument<|sep|>'
+    "<|close|>call<|sep|>"
+    "<|close|>tools<|sep|>"
+)
+LIST_BATCH_SIZES = (1, 4, 20)
+MARKER_PATTERN = re.compile(r"(<\|[a-z_]+\|>)")
+
+
+def encode_with_markers(tokenizer, text: str) -> list[int]:
+    """Token ids of model output text, every <|...|> marker as its special token."""
+    list_token_ids = []
+    for piece in MARKER_PATTERN.split(text):
+        if MARKER_PATTERN.fullmatch(piece):
+            list_token_ids.append(tokenizer.convert_tokens_to_ids(piece))
+        elif piece:
+            list_token_ids.extend(tokenizer.encode(piece, add_special_tokens=False))
+    return list_token_ids
+
+
+@pytest.mark.parametrize("batch_tokens", LIST_BATCH_SIZES)
+def test_header_and_arguments_in_one_chunk_are_sent_once(tokenizer, monkeypatch, batch_tokens):
+    monkeypatch.setenv(SglangStreamingPostProcessor.ENV_STREAM_TOOL_CALLS, "1")
+    post = SglangStreamingPostProcessor(
+        tokenizer=tokenizer,
+        tool_call_parser=FunctionCallParser(
+            tools=SHORT_TOOLS,
+            tool_call_parser="kimi_k3",
+        ),
+        reasoning_parser=None,
+        tool_call_parser_name="kimi_k3",
+    )
+    list_token_ids = encode_with_markers(tokenizer, SHORT_OUTPUT)
+    list_choices = []
+    for start in range(0, len(list_token_ids), batch_tokens):
+        is_last = start + batch_tokens >= len(list_token_ids)
+        choice = post.process_output(
+            {
+                "token_ids": list_token_ids[start : start + batch_tokens],
+                "finish_reason": "stop" if is_last else None,
+            }
+        )
+        if choice:
+            list_choices.append(choice)
+    list_calls = calls_of(list_choices)
+    list_headers = [tool_call for _, tool_call in list_calls if "id" in tool_call]
+    assert len(list_headers) == 1
+    assert list_headers[0]["function"]["name"] == "get_weather"
+    arguments = "".join(tool_call["function"].get("arguments", "") for _, tool_call in list_calls)
+    assert json.loads(arguments) == {"city": "Paris"}
