@@ -28,6 +28,7 @@ pub mod internal_content;
 mod media_fixtures;
 #[cfg(test)]
 mod media_schemas;
+pub mod message_tools;
 pub mod models;
 pub mod pooling;
 pub mod rerank;

@@ -78,6 +78,7 @@ use crate::protocols::openai::chat_completions::{
     tool_call_merge::{ToolCallMergeOutcome, merge_tool_call_chunk},
 };
 use crate::protocols::openai::internal_content::InternalContent;
+use crate::protocols::openai::message_tools::MessageTools;
 use crate::protocols::openai::{
     MediaDelivery, ParsingOptions,
     audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
@@ -2769,6 +2770,12 @@ async fn handler_chat_completions(
             return Err(error);
         }
     };
+    if let Err(message) = MessageTools::check(&body) {
+        let error = ErrorMessage::from_anyhow(invalid_argument(message).into(), "Invalid messages");
+        lifecycle_request.record_session(&request_id, None);
+        terminal.finish(terminal_outcome_for_error_response(&error));
+        return Err(error);
+    }
     if *FORCE_INCLUDE_USAGE && request.inner.stream.unwrap_or(false) {
         delta_common::force_include_usage(&mut request.inner.stream_options);
     }
