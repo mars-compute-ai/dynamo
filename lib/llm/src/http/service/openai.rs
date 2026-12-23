@@ -100,6 +100,7 @@ use crate::protocols::openai::{
     },
     videos::{NvCreateVideoRequest, NvVideosResponse},
 };
+use crate::protocols::session_key::{SessionApi, derive_session_id};
 use crate::protocols::unified::UnifiedRequest;
 use crate::request_template::{RequestTemplate, resolve_request_model};
 use crate::types::Annotated;
@@ -1276,6 +1277,27 @@ where
     Ok(request)
 }
 
+/// Give a request that names no session the one derived from its conversation start, so each turn
+/// of a conversation keeps to the worker whose prefix cache holds it. A session header wins.
+pub(super) fn attach_derived_session_affinity<T: Send + Sync + 'static>(
+    request: &mut Context<T>,
+    api: SessionApi,
+    body: &[u8],
+) {
+    if request
+        .get::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
+        .is_ok()
+    {
+        return;
+    }
+    if let Some(session_id) = derive_session_id(api, body) {
+        request.insert(
+            SESSION_AFFINITY_CONTEXT_KEY,
+            SessionAffinityId::new(session_id),
+        );
+    }
+}
+
 /// Record how long a gateway held the request before forwarding it, from its routing header.
 /// Like the other routing headers it is honored only while NvExt is enabled.
 pub(super) fn attach_upstream_elapsed<T: Send + Sync + 'static>(
@@ -1397,6 +1419,7 @@ async fn handler_completions(
             Some(classify_completion_request(request))
         })?;
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
+    attach_derived_session_affinity(&mut request, SessionApi::Completions, &body);
     let context = request.context();
 
     // create the connection handles
@@ -2804,6 +2827,7 @@ async fn handler_chat_completions(
             }
         };
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
+    attach_derived_session_affinity(&mut request, SessionApi::Chat, &body);
     if let Some(captured) = crate::request_trace::payload::capture_http_headers(&headers) {
         request.insert(
             crate::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,
@@ -4991,6 +5015,7 @@ async fn handler_responses(
             Some(classify_response_request(request))
         })?;
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
+    attach_derived_session_affinity(&mut request, SessionApi::Responses, &body);
     if let Some(captured) = crate::request_trace::payload::capture_http_headers(&headers) {
         request.insert(
             crate::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,
