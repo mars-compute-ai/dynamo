@@ -1185,6 +1185,21 @@ impl ModelManager {
             .any(|model| model.is_ready_to_serve())
     }
 
+    /// The client text for a request naming a model this frontend does not
+    /// serve; it names the served models, sorted.
+    pub fn model_not_found_message(&self, model: &str) -> String {
+        let mut list_names: Vec<String> = self.model_display_names().into_iter().collect();
+        list_names.sort();
+        match list_names.as_slice() {
+            [] => format!("The model '{model}' does not exist."),
+            [name] => format!("The model '{model}' does not exist. Served model: {name}."),
+            _ => format!(
+                "The model '{model}' does not exist. Served models: {}.",
+                list_names.join(", ")
+            ),
+        }
+    }
+
     pub fn model_display_names(&self) -> HashSet<String> {
         self.catalog
             .load()

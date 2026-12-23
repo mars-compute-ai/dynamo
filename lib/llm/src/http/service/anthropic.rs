@@ -653,7 +653,7 @@ async fn anthropic_messages(
                 ErrorClass::NotFound,
                 StatusCode::NOT_FOUND,
                 "not_found_error",
-                format!("Model '{}' not found", model),
+                state.manager().model_not_found_message(&model),
                 ErrorType::NotFound,
             )
             .into_marked_response(&mut inflight_guard),
@@ -1409,7 +1409,10 @@ async fn get_model(
 
     let models: HashSet<String> = state.manager().model_display_names();
     if !models.contains(model_id) {
-        return Err(super::openai::ErrorMessage::model_not_found());
+        return Err(super::openai::ErrorMessage::unknown_model(
+            state.manager(),
+            model_id,
+        ));
     }
 
     // Registered but incomplete worker set → 503, mirroring the OpenAI retrieve
