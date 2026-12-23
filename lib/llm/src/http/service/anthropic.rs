@@ -1066,9 +1066,11 @@ async fn anthropic_messages(
 // ---------------------------------------------------------------------------
 
 /// Handler for POST /v1/messages/count_tokens.
-/// Returns an estimated input token count using a len/3 heuristic.
+/// Returns the prompt tokens the chat engine renders when
+/// [`EngineTokenCount`] is enabled, else an estimate from a len/3 heuristic.
 async fn handler_count_tokens(
-    State((state, _template)): State<(Arc<service_v2::State>, Option<RequestTemplate>)>,
+    State((state, template)): State<(Arc<service_v2::State>, Option<RequestTemplate>)>,
+    Extension(AnthropicRequestId(request_id)): Extension<AnthropicRequestId>,
     headers: HeaderMap,
     request: ValidatedRequest<AnthropicCountTokensRequest>,
 ) -> Result<Response, Response> {
@@ -1086,11 +1088,143 @@ async fn handler_count_tokens(
     if state.strip_anthropic_preamble_enabled() {
         strip_billing_preamble(&mut request.system);
     }
-    let tokens = request.estimate_tokens();
+    let tokens = if EngineTokenCount::is_enabled() {
+        EngineTokenCount::count(EngineTokenCount {
+            state,
+            template,
+            headers,
+            request_id,
+            request,
+        })
+        .await?
+    } else {
+        request.estimate_tokens()
+    };
     Ok(Json(AnthropicCountTokensResponse {
         input_tokens: tokens,
     })
     .into_response())
+}
+
+/// A count_tokens request answered by the chat engine: the prompt rendered and
+/// billed exactly as a one-token Messages request with the same input would be,
+/// as SGLang's own count did. The engine sees the request-context metadata
+/// [`EngineTokenCount::METADATA_RENDER_ONLY`], which lets a chat processor that
+/// knows it answer with the usage alone; one that does not runs the one-token
+/// request.
+pub(crate) struct EngineTokenCount {
+    state: Arc<service_v2::State>,
+    template: Option<RequestTemplate>,
+    headers: HeaderMap,
+    request_id: String,
+    request: AnthropicCountTokensRequest,
+}
+
+impl EngineTokenCount {
+    /// Environment switch; any truthy value counts through the engine.
+    pub(crate) const ENV_ENABLE: &str = "DYN_HTTP_COUNT_TOKENS_BY_ENGINE";
+    /// Request-context metadata key that asks the chat processor to render the
+    /// prompt and answer with its usage, without generating.
+    pub(crate) const METADATA_RENDER_ONLY: &str = "dynamo.render_only";
+    /// Value of [`Self::METADATA_RENDER_ONLY`] for a token count.
+    pub(crate) const RENDER_ONLY_COUNT_TOKENS: &str = "count_tokens";
+    /// Output cap of the request the count is made from.
+    const MAX_TOKENS: u32 = 1;
+
+    /// Whether [`Self::ENV_ENABLE`] turns the engine count on; read once.
+    pub(crate) fn is_enabled() -> bool {
+        static IS_ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            dynamo_runtime::config::env_is_truthy(EngineTokenCount::ENV_ENABLE)
+        });
+        *IS_ENABLED
+    }
+
+    /// The prompt tokens of the request in the Chat sense: Messages
+    /// `input_tokens` plus `cache_read_input_tokens`.
+    ///
+    /// # Errors
+    ///
+    /// The engine's error answer, or a 500 when its answer states no usage.
+    async fn count(self) -> Result<u32, Response> {
+        let message_request = Self::message_request(self.request)?;
+        let metadata = extract_metadata_from_http(&self.headers)
+            .map_err(|err| AnthropicHandlerError::validation(err.to_string()).into_response())?;
+        let mut request =
+            Context::with_id_and_metadata(message_request, self.request_id.clone(), metadata);
+        attach_x_request_id(&mut request, &self.headers);
+        request.insert_metadata(Self::METADATA_RENDER_ONLY, Self::RENDER_ONLY_COUNT_TOKENS);
+        let metric_model = self
+            .state
+            .manager()
+            .metric_model_for(&request.model)
+            .to_string();
+        let inflight_guard = self.state.metrics_clone().create_inflight_guard(
+            &metric_model,
+            Endpoint::AnthropicMessages,
+            false,
+            &self.request_id,
+        );
+        let (mut connection_handle, stream_handle) = create_connection_monitor(
+            request.context(),
+            Some(self.state.metrics_clone()),
+            CancellationLabels {
+                model: metric_model,
+                endpoint: Endpoint::AnthropicMessages.to_string(),
+                request_type: "unary".to_string(),
+            },
+        )
+        .await;
+        let answer = anthropic_messages(
+            self.state,
+            self.template,
+            request,
+            self.headers,
+            stream_handle,
+            inflight_guard,
+        )
+        .await;
+        connection_handle.disarm();
+        let answer = answer?;
+        if !answer.status().is_success() {
+            return Err(answer);
+        }
+        let bytes = axum::body::to_bytes(answer.into_body(), get_body_limit())
+            .await
+            .map_err(|error| Self::failure(&error))?;
+        let usage = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|error| Self::failure(&error))?
+            .get("usage")
+            .cloned()
+            .unwrap_or_default();
+        let count = |name: &str| usage.get(name).and_then(serde_json::Value::as_u64);
+        let input_tokens = count("input_tokens")
+            .ok_or_else(|| Self::failure(&"the engine's answer states no usage"))?;
+        let total = input_tokens + count("cache_read_input_tokens").unwrap_or_default();
+        u32::try_from(total).map_err(|error| Self::failure(&error))
+    }
+
+    /// The one-token Messages request with the count request's input.
+    fn message_request(
+        request: AnthropicCountTokensRequest,
+    ) -> Result<AnthropicCreateMessageRequest, Response> {
+        let value = serde_json::json!({
+            "model": request.model,
+            "max_tokens": Self::MAX_TOKENS,
+            "messages": request.messages,
+            "system": request.system,
+            "tools": request.tools,
+            "stream": false,
+        });
+        serde_json::from_value(value)
+            .map_err(|error| AnthropicHandlerError::validation(error.to_string()).into_response())
+    }
+
+    fn failure(error: &dyn std::fmt::Display) -> Response {
+        anthropic_sanitized_error_with_details(
+            SanitizedError::Internal,
+            format!("count_tokens through the engine failed: {error}"),
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
