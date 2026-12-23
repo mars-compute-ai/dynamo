@@ -221,3 +221,19 @@ def test_output_cap_that_cannot_fit_is_refused(num_prompt_tokens, max_tokens, me
             max_tokens=max_tokens,
             window=WINDOW,
         )
+
+
+LIST_T1_TAIL = [163587, 39964, 163589, 163588, 39964, 163589, 163587, 12092, 163589]
+
+
+def test_thinking_off_prompt_opens_an_empty_think_block(tokenizer):
+    list_ids = prompt_ids(tokenizer, chat(chat_template_args=dict(THINKING_OFF_ARGS)))
+    assert list_ids[-len(LIST_T1_TAIL) :] == LIST_T1_TAIL
+    assert tokenizer.decode(list_ids).endswith(
+        "<|open|>think<|sep|><|close|>think<|sep|><|open|>response<|sep|>"
+    )
+
+
+def test_thinking_on_prompt_is_unchanged(tokenizer):
+    text = prompt_text(tokenizer, chat())
+    assert text.endswith('role="assistant"<|sep|><|open|>think<|sep|>')
