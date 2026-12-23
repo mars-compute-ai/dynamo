@@ -213,6 +213,7 @@ impl NvCreateChatCompletionRequest {
             .flatten();
         // vLLM's order: an explicit top-level grade wins, else the nested one.
         let reasoning_effort = thinking_effort_first
+            .clone()
             .or_else(|| {
                 self.inner
                     .reasoning_effort
@@ -228,6 +229,10 @@ impl NvCreateChatCompletionRequest {
                     .cloned()
             })
             .or(thinking_effort);
+        if thinking_effort_first.is_some() {
+            // The outranked top-level grade must not reach readers that prefer it.
+            self.inner.reasoning_effort = None;
+        }
 
         let has_template_control = self
             .chat_template_args
@@ -936,6 +941,7 @@ mod tests {
                 .unwrap();
             let args = request.chat_template_args.unwrap();
             assert_eq!(args["reasoning_effort"], json!(expected));
+            assert_eq!(request.inner.reasoning_effort.is_some(), !thinking_effort_first);
         }
     }
 
