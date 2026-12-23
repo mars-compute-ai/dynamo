@@ -25,6 +25,10 @@ use crate::reasoning_field::ReasoningField;
 pub(crate) static DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION: LazyLock<bool> =
     LazyLock::new(|| env_is_truthy(env_llm::DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION));
 
+/// Process-wide policy: prior assistant tool-call arguments pass as sent.
+pub(crate) static ACCEPT_RAW_HISTORY_TOOL_ARGUMENTS: LazyLock<bool> =
+    LazyLock::new(|| env_is_truthy(env_llm::DYN_ACCEPT_RAW_HISTORY_TOOL_ARGUMENTS));
+
 /// Metrics naming controls for frontend-owned services.
 ///
 /// Contains the optional metric name prefix resolved from `--metrics-prefix` or

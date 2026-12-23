@@ -28,7 +28,9 @@ use dynamo_runtime::config::{
 };
 use serde_json::Value;
 
-use crate::frontend_config::DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION;
+use crate::frontend_config::{
+    ACCEPT_RAW_HISTORY_TOOL_ARGUMENTS, DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION,
+};
 
 use super::{
     common_ext::{CommonExt, CommonExtProvider, extract_guided_decoding_options},
@@ -480,8 +482,18 @@ pub fn validate_stop(stop: &Option<dynamo_protocols::types::Stop>) -> Result<(),
 
 /// Validates messages array
 pub fn validate_messages(messages: &[ChatCompletionRequestMessage]) -> Result<(), anyhow::Error> {
+    validate_messages_with(messages, *ACCEPT_RAW_HISTORY_TOOL_ARGUMENTS)
+}
+
+fn validate_messages_with(
+    messages: &[ChatCompletionRequestMessage],
+    accept_raw_history_tool_arguments: bool,
+) -> Result<(), anyhow::Error> {
     if messages.is_empty() {
         anyhow::bail!("Messages array cannot be empty");
+    }
+    if accept_raw_history_tool_arguments {
+        return Ok(());
     }
     // Prior assistant tool-call messages in the request must carry arguments
     // as a JSON object string; reject bad non-empty shapes before chat-template rendering.
@@ -1580,5 +1592,27 @@ mod tests {
             request.validate(),
             "When n > 1, temperature must be greater than 0 to ensure diverse outputs. Got n=2, temperature=0",
         );
+    }
+
+    #[test]
+    fn raw_history_tool_arguments_pass_only_when_accepted() {
+        let messages: Vec<ChatCompletionRequestMessage> = serde_json::from_value(json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call_0", "type": "function",
+                "function": {"name": "f", "arguments": "{\"a\": 1"}
+            }]},
+            {"role": "tool", "tool_call_id": "call_0", "content": "ok"}
+        ]))
+        .unwrap();
+        let error = validate_messages_with(&messages, false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("must be a valid JSON object string"),
+            "{error}"
+        );
+        validate_messages_with(&messages, true).unwrap();
+        assert!(validate_messages_with(&[], true).is_err());
     }
 }
