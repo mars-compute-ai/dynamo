@@ -34,6 +34,7 @@ pub mod error;
 mod error_envelope;
 pub mod format_generate;
 pub mod frontend_extension;
+mod provider_headers;
 
 pub mod health;
 pub mod metrics;

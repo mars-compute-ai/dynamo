@@ -29,6 +29,7 @@ use super::metrics::{
     register_frontend_metrics_start_time_metric, register_lora_allocation_metrics,
     register_model_ready_metric,
 };
+use super::provider_headers::ProviderHeaders;
 use super::worker_metrics::register_worker_metrics;
 use crate::discovery::ModelManager;
 use crate::endpoint_type::EndpointType;
@@ -1897,6 +1898,22 @@ impl HttpServiceConfigBuilder {
                     .on_response(on_response),
             );
         let router = router.fallback_service(unmatched_router);
+
+        let list_generation_paths = [
+            (HTTP_SVC_CHAT_PATH_ENV, "/v1/chat/completions"),
+            (HTTP_SVC_RESPONSES_PATH_ENV, "/v1/responses"),
+        ]
+        .into_iter()
+        .map(|(env, default)| var(env).unwrap_or_else(|_| default.to_string()))
+        .chain(api_surface.anthropic_path().map(str::to_owned))
+        .collect();
+        let router = match ProviderHeaders::from_env(list_generation_paths) {
+            Some(provider) => router.layer(axum::middleware::from_fn_with_state(
+                Arc::new(provider),
+                ProviderHeaders::middleware,
+            )),
+            None => router,
+        };
 
         let router = match ErrorEnvelope::from_env(api_surface.clone()) {
             Some(envelope) => router.layer(axum::middleware::from_fn_with_state(
