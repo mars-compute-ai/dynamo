@@ -770,6 +770,8 @@ async fn tool_choice_controls_parallel_calls() {
                     &json!({
                         "model": MODEL, "max_tokens": 128, "stream": stream,
                         "tools": [tool("read_file")], "tool_choice": choice,
+                        // Forcing a tool needs thinking off.
+                        "thinking": {"type": "disabled"},
                         "messages": [{"role": "user", "content": "Read /a and /b"}]
                     }),
                 )
