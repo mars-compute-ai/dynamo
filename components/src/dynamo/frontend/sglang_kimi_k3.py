@@ -40,6 +40,7 @@ class KimiK3Request:
     THINKING_OFF_TEMPERATURE_MIN = 0
     THINKING_OFF_TEMPERATURE_MAX = 1
     TOP_P_DEFAULT = 0.95
+    MAP_THINKING_OFF_KWARGS = {"thinking": False, "enable_thinking": False, "thinking_mode": "disabled"}
     TOOL_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,127}$")
     TOOL_NAME_RULE = (
         "must start with a letter and contain only letters, digits, '_' or '-' "
@@ -64,6 +65,7 @@ class KimiK3Request:
             InvalidArgument: the vendor API refuses the request
         """
         self.alias_effort(request)
+        self.continue_partial_assistant(request)
         self.check_tools(request)
         self.canonicalize_schemas(request)
         if protocol == self.PROTOCOL_CHAT:
@@ -113,6 +115,29 @@ class KimiK3Request:
             ):
                 return True
         return False
+
+    @classmethod
+    def continue_partial_assistant(cls, request: dict[str, Any]) -> None:
+        """Continue a last assistant message marked partial, in the response channel (MC-31).
+
+        The request is marked continue_final_message and thinking is turned off, so the prompt
+        ends in the open response channel followed by the partial text.
+
+        Args:
+            request: the chat request, changed in place
+        """
+        list_messages = request.get("messages")
+        if not (
+            isinstance(list_messages, list)
+            and list_messages
+            and isinstance(list_messages[-1], dict)
+            and list_messages[-1].get("role") == "assistant"
+            and list_messages[-1].get("partial") is True
+        ):
+            return
+        request["continue_final_message"] = True
+        request.pop("reasoning_effort", None)
+        cls.template_kwargs(request).update(cls.MAP_THINKING_OFF_KWARGS)
 
     @classmethod
     def check_tools(cls, request: dict[str, Any]) -> None:

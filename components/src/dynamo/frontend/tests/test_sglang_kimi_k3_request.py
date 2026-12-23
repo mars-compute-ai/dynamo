@@ -398,3 +398,44 @@ def test_tools_within_the_vendor_rule_pass():
             ],
         )
     )
+
+
+def partial_chat() -> dict:
+    """A chat request whose last assistant message is partial."""
+    return chat(
+        messages=[
+            {"role": "user", "content": "Count to five."},
+            {"role": "assistant", "content": "One, two,", "partial": True},
+        ],
+        reasoning_effort="max",
+    )
+
+
+def test_partial_assistant_is_continued_in_the_response_channel(tokenizer):
+    request = partial_chat()
+    text = prompt_text(tokenizer, request)
+    assert request["continue_final_message"] is True
+    assert text.endswith(
+        "<|open|>think<|sep|><|close|>think<|sep|><|open|>response<|sep|>One, two,"
+    )
+    assert text.count("One, two,") == 1
+    assert "thinking_effort" not in text
+
+
+def test_partial_continuation_is_answer_text(tokenizer):
+    list_chunks, _ = serve(
+        tokenizer,
+        partial_chat(),
+        " three<|close|>response<|sep|><|close|>message<|sep|>",
+    )
+    list_deltas = [chunk["choices"][0]["delta"] for chunk in list_chunks if chunk["choices"]]
+    assert "".join(delta.get("content") or "" for delta in list_deltas) == " three"
+    assert not any(delta.get("reasoning_content") for delta in list_deltas)
+
+
+def test_assistant_without_partial_is_not_continued(tokenizer):
+    request = partial_chat()
+    request["messages"][-1].pop("partial")
+    text = prompt_text(tokenizer, request)
+    assert "continue_final_message" not in request
+    assert text.endswith("<|open|>think<|sep|>")

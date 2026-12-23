@@ -386,6 +386,7 @@ class KimiK3PromptRenderer:
         template_kwargs["tokenize"] = True
         template_kwargs["return_dict"] = False
 
+        messages, assistant_prefix = self.split_final_assistant(request, messages)
         template_messages, list_image_prompts = self.media_messages(
             _normalize_kimi_k3_messages(messages),
         )
@@ -397,7 +398,37 @@ class KimiK3PromptRenderer:
             )
         except (TemplateError, TypeError) as exc:
             raise PreprocessError(str(exc)) from exc
-        return self.with_empty_think_block(_normalize_prompt_token_ids(rendered))
+        list_prompt_ids = self.with_empty_think_block(_normalize_prompt_token_ids(rendered))
+        if assistant_prefix:
+            list_prompt_ids += self._tokenizer.encode(assistant_prefix, add_special_tokens=False)
+        return list_prompt_ids
+
+    @staticmethod
+    def split_final_assistant(
+        request: dict[str, Any],
+        messages: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """The messages to render and the text to continue, for continue_final_message.
+
+        The K3 encoder has no continue mode; as SGLang's serving layer does, a final assistant
+        message with text content is taken out, the rest rendered with a generation prompt, and
+        its text appended after it.
+
+        Args:
+            request: the chat request
+            messages: the messages to render
+
+        Returns:
+            the messages to render, and the text to append or None
+        """
+        if not (
+            request.get("continue_final_message")
+            and messages
+            and messages[-1].get("role") == "assistant"
+            and isinstance(messages[-1].get("content"), str)
+        ):
+            return messages, None
+        return messages[:-1], messages[-1]["content"]
 
 
 class DeepSeekPromptRenderer:
