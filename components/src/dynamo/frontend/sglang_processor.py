@@ -52,7 +52,12 @@ from .sglang_prepost import (
     preprocess_chat_request,
     resolve_skip_special_tokens,
 )
-from .sglang_kimi_k3 import KimiK3AnswerGate, KimiK3Request, KimiK3Usage
+from .sglang_kimi_k3 import (
+    KimiK3AnswerGate,
+    KimiK3InternalContent,
+    KimiK3Request,
+    KimiK3Usage,
+)
 from .sglang_prompt_renderer import (
     KimiK3PromptRenderer,
     PromptRenderer,
@@ -1062,6 +1067,16 @@ class SglangProcessor:
             # Stop strings match the answer only; the engine would match thinking too.
             dynamo_preproc["stop_conditions"]["stop"] = []
         kimi_k3_usage = KimiK3Usage(tokens) if is_kimi_k3 else None
+        internal_content = (
+            KimiK3InternalContent(tokens)
+            if is_kimi_k3 and KimiK3InternalContent.is_requested(request)
+            else None
+        )
+        if internal_content is not None:
+            # Internal content carries the sampled logprobs whether or not the client asked.
+            output_options = dynamo_preproc.setdefault("output_options", {})
+            if output_options.get("logprobs") is None:
+                output_options["logprobs"] = 0
         do_drop_reasoning = is_kimi_k3 and KimiK3Request.is_thinking_off(request)
         token_count = 0
         post_proc_total_ms = 0.0
@@ -1157,6 +1172,9 @@ class SglangProcessor:
                     token_count += chunk_token_count
 
                 envelope: dict[str, Any] = {"_dynamo_annotated": True}
+                if choice and internal_content is not None:
+                    if list_internal := internal_content.take():
+                        choice["internal_content"] = list_internal
                 if choice:
                     dynamo_out: dict[str, Any] = {
                         "id": f"chatcmpl-{request_id}",
@@ -1303,6 +1321,8 @@ class SglangProcessor:
                     break
 
                 new_ids = engine_response["token_ids"]
+                if internal_content is not None:
+                    internal_content.add(new_ids, engine_response.get("log_probs"))
                 log_probs = (
                     engine_response.get("log_probs")
                     if logprobs_count is not None

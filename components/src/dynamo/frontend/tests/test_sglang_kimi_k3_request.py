@@ -294,6 +294,7 @@ def serve(
         item = {
             "token_ids": list_ids[start : start + batch_tokens],
             "finish_reason": "stop" if is_last else None,
+            "log_probs": [-0.5] * len(list_ids[start : start + batch_tokens]),
         }
         if is_last and map_usage is not None:
             item["completion_usage"] = map_usage
@@ -591,3 +592,55 @@ def test_stop_strings_match_from_the_start_with_thinking_off(tokenizer):
     )
     list_deltas = [chunk["choices"][0]["delta"] for chunk in list_chunks if chunk["choices"]]
     assert "".join(d.get("content") or "" for d in list_deltas) == "Go "
+
+
+def internal_request(**map_fields) -> dict:
+    """A streamed chat request asking for internal content."""
+    return chat(stream=True, stream_options={"include_internal_content": True}, **map_fields)
+
+
+@pytest.mark.parametrize("batch_tokens", [1, 5])
+def test_internal_content_carries_every_token_once(tokenizer, batch_tokens):
+    output = "plan<|close|>think<|sep|><|open|>response<|sep|>Hi there<|close|>response<|sep|>"
+    list_chunks, routed_engine = serve(
+        tokenizer,
+        internal_request(),
+        output,
+        batch_tokens=batch_tokens,
+    )
+    list_parts = [
+        part
+        for chunk in list_chunks
+        for choice in chunk["choices"]
+        for part in choice.get("internal_content") or []
+    ]
+    list_ids = [token_id for part in list_parts for token_id in part["token_ids"]]
+    list_logprobs = [logprob for part in list_parts for logprob in part["logprobs"]]
+    assert list_ids == [163587, 39964, 163589] + encode_with_markers(tokenizer, output)
+    assert list_logprobs == [-9999.0] * 3 + [-0.5] * (len(list_ids) - 3)
+    assert all(part["token_ids"] for part in list_parts)
+    assert not any(choice.get("logprobs") for chunk in list_chunks for choice in chunk["choices"])
+    assert routed_engine.requests[0]["output_options"]["logprobs"] == 0
+
+
+def test_internal_content_opens_the_response_channel_with_thinking_off(tokenizer):
+    list_chunks, _ = serve(
+        tokenizer,
+        internal_request(chat_template_args=dict(THINKING_OFF_ARGS)),
+        "Hi<|close|>response<|sep|>",
+    )
+    first = next(
+        choice["internal_content"][0]
+        for chunk in list_chunks
+        for choice in chunk["choices"]
+        if choice.get("internal_content")
+    )
+    assert first["token_ids"][:3] == [163587, 12092, 163589]
+
+
+def test_internal_content_only_when_asked(tokenizer):
+    list_chunks, routed_engine = serve(tokenizer, chat(stream=True), "plan<|close|>think<|sep|>Hi")
+    assert not any(
+        "internal_content" in choice for chunk in list_chunks for choice in chunk["choices"]
+    )
+    assert routed_engine.requests[0]["output_options"]["logprobs"] is None

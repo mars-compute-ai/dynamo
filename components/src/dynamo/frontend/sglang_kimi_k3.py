@@ -536,3 +536,70 @@ class KimiK3AnswerGate:
                 return start + num_end - len(self._list_tail)
         self._list_tail = list_ids[-(num_end - 1) :]
         return None
+
+
+class KimiK3InternalContent:
+    """The generated tokens behind each streamed Chat frame, as the vendor sends them (P0.5, MC-24).
+
+    Asked for with stream_options.include_internal_content on a streamed Chat request. Every
+    generated token goes out once and in order, with its sampled logprob, on the next frame that
+    is sent; the first part opens with the channel the prompt opened (think or response), scored
+    MISSING_LOGPROB. A frame with no new tokens carries none.
+    """
+
+    MISSING_LOGPROB = -9999.0
+
+    def __init__(self, list_prompt_ids: list[int]) -> None:
+        num_stub = len(KimiK3Usage.LIST_THINK_STUB)
+        is_thinking = tuple(list_prompt_ids[-num_stub:]) == KimiK3Usage.LIST_THINK_STUB
+        list_start = KimiK3Usage.LIST_THINK_STUB if is_thinking else KimiK3Usage.LIST_RESPONSE_STUB
+        self._list_ids: list[int] = list(list_start)
+        self._list_logprobs: list[float] = [self.MISSING_LOGPROB] * len(list_start)
+
+    @staticmethod
+    def is_requested(request: dict[str, Any]) -> bool:
+        """Whether a request asks for internal content.
+
+        Args:
+            request: the chat request
+
+        Returns:
+            True for a streamed request with stream_options.include_internal_content true
+        """
+        stream_options = request.get("stream_options")
+        return bool(
+            request.get("stream")
+            and isinstance(stream_options, dict)
+            and stream_options.get("include_internal_content") is True
+        )
+
+    def add(
+        self,
+        list_token_ids: list[int],
+        list_logprobs: list[float] | None,
+    ) -> None:
+        """Queue generated tokens for the next frame.
+
+        Args:
+            list_token_ids: the tokens, in generation order
+            list_logprobs: their sampled logprobs, or None when the engine sent none
+        """
+        if not isinstance(list_logprobs, list) or len(list_logprobs) != len(list_token_ids):
+            list_logprobs = [self.MISSING_LOGPROB] * len(list_token_ids)
+        self._list_ids.extend(list_token_ids)
+        self._list_logprobs.extend(
+            self.MISSING_LOGPROB if logprob is None else logprob for logprob in list_logprobs
+        )
+
+    def take(self) -> list[dict[str, Any]] | None:
+        """The internal content of the frame being sent: the tokens queued since the last one.
+
+        Returns:
+            one part with the tokens and their logprobs, or None when none are queued
+        """
+        if not self._list_ids:
+            return None
+        list_parts = [{"token_ids": self._list_ids, "logprobs": self._list_logprobs}]
+        self._list_ids = []
+        self._list_logprobs = []
+        return list_parts
