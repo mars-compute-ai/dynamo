@@ -17,6 +17,7 @@ pub use tool_names::ToolNameMap;
 
 use std::collections::{HashMap, HashSet};
 
+use crate::protocols::cache_meter::{CacheMeter, PromptCacheOptions};
 use dynamo_protocols::types::responses::{
     AssistantRole, FunctionCallOutput, FunctionToolCall, IncludeEnum, IncompleteDetails,
     InputContent, InputImageContent, InputItem, InputOutputMessageContent, InputParam, InputRole,
@@ -117,6 +118,11 @@ pub struct NvResponse {
     pub frequency_penalty: f32,
     #[serde(default)]
     pub store: bool,
+
+    /// The request's `prompt_cache_options`, echoed as sent. The pinned SDK
+    /// models only OpenAI's values, so the echo is written at serialization.
+    #[serde(skip)]
+    pub prompt_cache_options: Option<serde_json::Value>,
 }
 
 impl TryFrom<serde_json::Value> for NvResponse {
@@ -158,6 +164,7 @@ impl TryFrom<serde_json::Value> for NvResponse {
             store,
             template_tools,
             requested_tool_choice,
+            prompt_cache_options: None,
         })
     }
 }
@@ -229,6 +236,9 @@ impl Serialize for NvResponse {
         }
         if let Some(nvext) = &self.nvext {
             obj.insert("nvext".into(), nvext.clone());
+        }
+        if let Some(options) = &self.prompt_cache_options {
+            obj.insert("prompt_cache_options".into(), options.clone());
         }
 
         value.serialize(serializer)
@@ -1476,6 +1486,9 @@ pub struct ResponseParams {
     pub prompt_cache_key: Option<String>,
     pub prompt_cache_retention: Option<PromptCacheRetention>,
     pub safety_identifier: Option<String>,
+    /// `prompt_cache_options` as sent: asks for cache-write metering (R10)
+    /// and is echoed on the response object.
+    pub prompt_cache_options: Option<PromptCacheOptions>,
 }
 
 /// Map a terminal Chat Completions reason that makes a Responses result non-success-like.
@@ -1985,7 +1998,7 @@ pub fn chat_completion_to_response(
             }
         }
     }
-    let response = Response {
+    let mut response = Response {
         prompt_cache_options: None,
         prompt_cache_diagnostics: None,
         moderation: None,
@@ -2073,6 +2086,11 @@ pub fn chat_completion_to_response(
             total_tokens: u.total_tokens,
         }),
     };
+    if params.prompt_cache_options.is_some()
+        && let Some(usage) = response.usage.as_mut()
+    {
+        CacheMeter::meter_responses_usage(usage);
+    }
 
     Ok(NvResponse {
         template_tools: params.echoed_tools(),
@@ -2082,6 +2100,10 @@ pub fn chat_completion_to_response(
         presence_penalty: params.presence_penalty.unwrap_or(0.0),
         frequency_penalty: params.frequency_penalty.unwrap_or(0.0),
         store: params.store.unwrap_or(false),
+        prompt_cache_options: params
+            .prompt_cache_options
+            .as_ref()
+            .map(|options| options.value().clone()),
     })
 }
 
@@ -2216,6 +2238,40 @@ mod tests {
         let nv_req: NvCreateChatCompletionRequest = request.try_into().unwrap();
         assert_eq!(nv_req.inner.logprobs, Some(true));
         assert_eq!(nv_req.inner.top_logprobs, Some(0));
+    }
+
+    /// `prompt_cache_options` asks for cache-write metering and is echoed on
+    /// the response object as sent (R10); without it nothing is metered.
+    #[test]
+    fn prompt_cache_options_meter_writes_and_are_echoed() {
+        for (body, expected_write, expected_echo) in [
+            (
+                br#"{"prompt_cache_options":{"ttl":"5m"}}"#.as_slice(),
+                256,
+                serde_json::json!({"ttl": "5m"}),
+            ),
+            (br#"{}"#.as_slice(), 0, serde_json::Value::Null),
+        ] {
+            let mut chat_resp = make_chat_resp_with_text("hi");
+            chat_resp.inner.usage = Some(dynamo_protocols::types::CompletionUsage {
+                prompt_tokens: 300,
+                completion_tokens: 1,
+                total_tokens: 301,
+                prompt_tokens_details: None,
+                completion_tokens_details: None,
+            });
+            let params = ResponseParams {
+                prompt_cache_options: PromptCacheOptions::from_body(body),
+                ..Default::default()
+            };
+            let response = chat_completion_to_response(chat_resp, &params, None).unwrap();
+            let json = serde_json::to_value(&response).unwrap();
+            assert_eq!(
+                json["usage"]["input_tokens_details"]["cache_write_tokens"],
+                expected_write
+            );
+            assert_eq!(json["prompt_cache_options"], expected_echo);
+        }
     }
 
     /// Aggregated chat scores land on the output text part, with bytes and

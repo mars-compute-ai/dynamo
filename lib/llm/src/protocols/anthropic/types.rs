@@ -599,13 +599,11 @@ fn convert_anthropic_tool_choice(
 /// so `input_tokens` excludes both, and each is clamped so the parts never exceed the prompt.
 pub(super) fn completion_usage_to_anthropic(usage: &CompletionUsage) -> AnthropicUsage {
     let details = usage.prompt_tokens_details.as_ref();
+    // Always present, as zero when nothing was read from the cache (R10).
     let cache_read_input_tokens = details
         .and_then(|details| details.cached_tokens)
-        .map(|tokens| tokens.min(usage.prompt_tokens))
-        .filter(|&tokens| tokens > 0);
-    let uncached_tokens = usage
-        .prompt_tokens
-        .saturating_sub(cache_read_input_tokens.unwrap_or(0));
+        .map_or(0, |tokens| tokens.min(usage.prompt_tokens));
+    let uncached_tokens = usage.prompt_tokens.saturating_sub(cache_read_input_tokens);
     // `cache_write_tokens` is `i64`; clamping in `i64` keeps the cast lossless.
     let cache_creation_input_tokens = details
         .and_then(|details| details.cache_write_tokens)
@@ -618,7 +616,7 @@ pub(super) fn completion_usage_to_anthropic(usage: &CompletionUsage) -> Anthropi
         output_tokens: usage.completion_tokens,
         // Always present, as zero when the backend reports no cache writes.
         cache_creation_input_tokens: Some(cache_creation_input_tokens),
-        cache_read_input_tokens,
+        cache_read_input_tokens: Some(cache_read_input_tokens),
     }
 }
 
@@ -961,6 +959,7 @@ pub fn chat_completion_to_anthropic_response(
         .map(completion_usage_to_anthropic)
         .unwrap_or(AnthropicUsage {
             cache_creation_input_tokens: Some(0),
+            cache_read_input_tokens: Some(0),
             ..Default::default()
         });
 
@@ -1748,7 +1747,7 @@ mod tests {
 
         // (details, input_tokens, cache_read_input_tokens, cache_creation_input_tokens)
         for (prompt_tokens_details, expected_input, expected_read, expected_write) in [
-            (None, 13, None, 0),
+            (None, 13, Some(0), 0),
             (
                 Some(PromptTokensDetails {
                     cached_tokens: Some(3),
@@ -1831,8 +1830,8 @@ mod tests {
         for (cached, write, expected_input, expected_read, expected_write) in [
             (Some(5), Some(20), 0, Some(5), 7),
             (Some(20), Some(4), 0, Some(12), 0),
-            (None, Some(-3), 12, None, 0),
-            (None, Some(i64::MAX), 0, None, 12),
+            (None, Some(-3), 12, Some(0), 0),
+            (None, Some(i64::MAX), 0, Some(0), 12),
         ] {
             let usage = CompletionUsage {
                 prompt_tokens: 12,

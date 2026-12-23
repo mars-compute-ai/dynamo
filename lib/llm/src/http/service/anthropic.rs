@@ -51,6 +51,7 @@ use crate::protocols::anthropic::types::{
     AnthropicMessageContent, AnthropicTool, AnthropicToolChoice, AnthropicToolChoiceMode,
     SystemContent, chat_completion_to_anthropic_response,
 };
+use crate::protocols::cache_meter::{CacheMeter, CacheTtl};
 use crate::protocols::common::extensions::{
     AGENT_CONTEXT_CONTEXT_KEY, SESSION_AFFINITY_CONTEXT_KEY, agent_context_from_headers,
     apply_cache_salt_header_override, apply_header_routing_overrides,
@@ -543,6 +544,9 @@ async fn handler_anthropic_messages(
     super::openai::attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
     super::openai::attach_derived_session_affinity(&mut request, SessionApi::Messages, &raw_body);
     RequestProtocol::Messages.mark(&mut request);
+    if let Some(cache_meter) = cache_meter {
+        request.insert(CacheMeter::CONTEXT_KEY, cache_meter);
+    }
     let response_headers = ResponseHeaders::default();
     if !streaming || state.streaming_backend_error_check() != BackendErrorCheck::Skip {
         request.insert(RESPONSE_HEADERS_CONTEXT_KEY, response_headers.clone());
@@ -594,6 +598,10 @@ async fn anthropic_messages(
 ) -> Result<Response, Response> {
     let streaming = request.stream;
     let request_id = request.id().to_string();
+    let cache_meter = request
+        .get::<CacheMeter>(CacheMeter::CONTEXT_KEY)
+        .ok()
+        .map(|cache_meter| *cache_meter);
 
     // Apply template defaults before capturing model (must happen first so
     // engine lookup and metrics use the resolved model name).
@@ -1082,6 +1090,20 @@ async fn anthropic_messages(
 
         inflight_guard.mark_ok();
 
+        let Some(cache_meter) = cache_meter else {
+            return Ok(Json(response).into_response());
+        };
+        let mut response = serde_json::to_value(&response).map_err(|error| {
+            anthropic_error(
+                ErrorClass::Internal,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                &format!("Failed to serialize the response: {error}"),
+            )
+        })?;
+        if let Some(serde_json::Value::Object(usage)) = response.get_mut("usage") {
+            cache_meter.meter_messages_usage(usage);
+        }
         Ok(Json(response).into_response())
     }
 }

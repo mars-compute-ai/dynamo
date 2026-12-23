@@ -19,6 +19,7 @@ use super::types::{
     AnthropicResponseContentBlock, AnthropicStopReason, AnthropicStreamEvent, AnthropicUsage,
     anthropic_stop_fields, backend_id_occurrence, completion_usage_to_anthropic, tool_use_id,
 };
+use crate::protocols::cache_meter::CacheMeter;
 use crate::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use crate::protocols::unified::AnthropicContext;
 
@@ -121,12 +122,17 @@ impl AnthropicStreamConverter {
             text_block_index: 0,
             usage: AnthropicUsage {
                 input_tokens: estimated_input_tokens,
-                // Keep the field present when the backend does not report usage.
+                // Keep the fields present when the backend does not report usage.
                 cache_creation_input_tokens: Some(0),
+                cache_read_input_tokens: Some(0),
                 ..Default::default()
             },
             saw_backend_usage: false,
             published: AnthropicUsage::default(),
+            is_delta_usage: true,
+            cache_meter: None,
+            is_start_deferred: false,
+            is_start_emitted: false,
             tool_call_states: Vec::new(),
             chat_id: String::new(),
             pending_text: Vec::new(),
@@ -557,6 +563,28 @@ impl AnthropicStreamConverter {
         events.push(make_sse_event("message_start", &event));
     }
 
+    fn make_message_delta_event(
+        &self,
+        message_delta: &AnthropicStreamEvent,
+    ) -> Result<Event, anyhow::Error> {
+        let Some(cache_meter) = self.cache_meter else {
+            return make_sse_event("message_delta", message_delta);
+        };
+        let mut value = serde_json::to_value(message_delta)?;
+        if let Some(serde_json::Value::Object(usage)) = value.get_mut("usage") {
+            cache_meter.meter_messages_usage(usage);
+        }
+        Ok(Event::default()
+            .event("message_delta")
+            .data(serde_json::to_string(&value)?))
+    }
+
+    fn append_deferred_start(&mut self, events: &mut Vec<Result<Event, anyhow::Error>>) {
+        if self.is_start_deferred {
+            self.append_start_events(events);
+        }
+    }
+
     /// Process a single chat completion stream chunk and return zero or more SSE events.
     pub fn process_chunk(
         &mut self,
@@ -852,7 +880,7 @@ impl AnthropicStreamConverter {
             },
             usage: self.usage.clone(),
         };
-        events.push(make_sse_event("message_delta", &message_delta));
+        events.push(self.make_message_delta_event(&message_delta));
 
         // Emit message_stop
         let message_stop = AnthropicStreamEvent::MessageStop {};
@@ -2381,15 +2409,16 @@ mod tests {
         }
     }
 
-    /// Streaming usage reports cache writes as `cache_creation_input_tokens` (zero when
-    /// absent), excluded from `input_tokens`; `total_tokens` stays prompt plus completion.
+    /// Streaming usage reports cache reads and writes as `cache_read_input_tokens` and
+    /// `cache_creation_input_tokens` (zero when absent, R10), excluded from `input_tokens`;
+    /// `total_tokens` stays prompt plus completion.
     #[tokio::test]
     async fn test_stream_usage_defaults_and_preserves_cache_write_tokens() {
         use dynamo_protocols::types::PromptTokensDetails;
 
         // (details, input_tokens, cache_read_input_tokens, cache_creation_input_tokens)
         for (prompt_tokens_details, expected_input, expected_read, expected_write) in [
-            (None, 13, None, 0),
+            (None, 13, Some(0), 0),
             (
                 Some(PromptTokensDetails {
                     cached_tokens: Some(3),
@@ -3083,7 +3112,8 @@ mod tests {
             sse_values(std::mem::take(&mut events)).await,
             vec![
                 serde_json::json!({"type": "ping", "usage": {"input_tokens": 10,
-                "output_tokens": 2, "cache_creation_input_tokens": 0, "total_tokens": 12}})
+                "output_tokens": 2, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+                "total_tokens": 12}})
             ],
             "one ping, not repeated while usage is unchanged"
         );

@@ -40,6 +40,7 @@ use super::{
     ResponseParams, chat_logprobs_to_output_text, output_text_logprobs_to_events,
     responses_incomplete_reason,
 };
+use crate::protocols::cache_meter::{CacheMeter, PromptCacheOptions};
 use crate::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use crate::protocols::unified::ResponsesContext;
 
@@ -589,6 +590,11 @@ impl ResponseStreamConverter {
                 },
                 total_tokens: u.total_tokens,
             });
+            if self.params.prompt_cache_options.is_some()
+                && let Some(usage) = self.usage.as_mut()
+            {
+                CacheMeter::meter_responses_usage(usage);
+            }
         }
 
         // Terminal status must be known before phase/text boundaries can flush
@@ -1542,6 +1548,11 @@ impl ResponseStreamConverter {
             presence_penalty: self.params.presence_penalty.unwrap_or(0.0),
             frequency_penalty: self.params.frequency_penalty.unwrap_or(0.0),
             store: self.params.store.unwrap_or(false),
+            prompt_cache_options: self
+                .params
+                .prompt_cache_options
+                .as_ref()
+                .map(PromptCacheOptions::value),
         };
         serde_json::to_string(&ResponseEventForSpec::new(
             get_event_type(event),
@@ -1559,6 +1570,7 @@ struct ResponseSpecFields<'a> {
     presence_penalty: f32,
     frequency_penalty: f32,
     store: bool,
+    prompt_cache_options: Option<&'a serde_json::Value>,
 }
 
 struct ResponseEventForSpec<'a> {
@@ -1661,6 +1673,9 @@ impl Serialize for ResponseForSpec<'_> {
         map.serialize_entry("presence_penalty", &self.spec.presence_penalty)?;
         map.serialize_entry("frequency_penalty", &self.spec.frequency_penalty)?;
         map.serialize_entry("store", &self.spec.store)?;
+        if let Some(options) = self.spec.prompt_cache_options {
+            map.serialize_entry("prompt_cache_options", options)?;
+        }
 
         map.end()
     }
@@ -3803,6 +3818,47 @@ mod tests {
                 }),
             );
         }
+    }
+
+    /// `prompt_cache_options` asks for cache-write metering and is echoed on
+    /// every response object the stream carries (R10).
+    #[test]
+    fn prompt_cache_options_meter_writes_and_are_echoed() {
+        use dynamo_protocols::types::{CompletionUsage, PromptTokensDetails};
+
+        let params = ResponseParams {
+            prompt_cache_options: PromptCacheOptions::from_body(
+                br#"{"prompt_cache_options":{"ttl":"1h"}}"#,
+            ),
+            ..default_params()
+        };
+        let mut conv = ResponseStreamConverter::new("test-model".into(), params);
+        let mut chunk = finish_chunk(FinishReason::Stop);
+        chunk.inner.usage = Some(CompletionUsage {
+            prompt_tokens: 600,
+            completion_tokens: 2,
+            total_tokens: 602,
+            prompt_tokens_details: Some(PromptTokensDetails {
+                cached_tokens: Some(256),
+                ..Default::default()
+            }),
+            completion_tokens_details: None,
+        });
+        let mut events = Vec::new();
+        conv.append_chunk_events(&chunk, &mut events);
+        let event = ResponseStreamEvent::ResponseCompleted(ResponseCompletedEvent {
+            sequence_number: conv.next_seq(),
+            response: conv.make_response(Status::Completed, vec![]),
+        });
+        let json = optimized_event_json(&conv, &event);
+        assert_eq!(
+            json["response"]["usage"]["input_tokens_details"],
+            serde_json::json!({"cached_tokens": 256, "cache_write_tokens": 256}),
+        );
+        assert_eq!(
+            json["response"]["prompt_cache_options"],
+            serde_json::json!({"ttl": "1h"})
+        );
     }
 
     #[test]

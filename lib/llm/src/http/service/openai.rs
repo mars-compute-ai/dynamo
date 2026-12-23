@@ -62,6 +62,7 @@ use crate::preprocessor::{
     PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
     decode_base64_to_floats,
 };
+use crate::protocols::cache_meter::PromptCacheOptions;
 use crate::protocols::common::extensions::{
     AGENT_CONTEXT_CONTEXT_KEY, AgentContext, InputTrigger, NvExt as CommonNvExt,
     SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId, UPSTREAM_ELAPSED_CONTEXT_KEY,
@@ -5113,6 +5114,9 @@ async fn handler_responses(
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
     attach_derived_session_affinity(&mut request, SessionApi::Responses, &body);
     RequestProtocol::Responses.mark(&mut request);
+    if let Some(options) = PromptCacheOptions::from_body(&body) {
+        request.insert(PromptCacheOptions::CONTEXT_KEY, options);
+    }
     if let Some(captured) = crate::request_trace::payload::capture_http_headers(&headers) {
         request.insert(
             crate::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,
@@ -5253,6 +5257,10 @@ async fn responses(
             .map(|tools| tools.iter().map(|tool| tool.inner.clone()).collect()),
         template_tools: request.inner.tools.clone(),
         loaded_tools,
+        prompt_cache_options: request
+            .get::<PromptCacheOptions>(PromptCacheOptions::CONTEXT_KEY)
+            .ok()
+            .map(|options| options.as_ref().clone()),
         tool_choice: request.inner.tool_choice.clone(),
         instructions: request.inner.instructions.clone(),
         reasoning: request.inner.reasoning.clone(),

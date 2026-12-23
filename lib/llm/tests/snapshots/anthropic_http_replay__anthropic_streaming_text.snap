@@ -18,7 +18,8 @@ expression: "canonicalize(serde_json::to_value(events).unwrap())"
         "usage": {
           "input_tokens": 2,
           "output_tokens": 0,
-          "cache_creation_input_tokens": 0
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0
         }
       }
     }
@@ -42,12 +43,6 @@ expression: "canonicalize(serde_json::to_value(events).unwrap())"
       "delta": {
         "type": "text_delta",
         "text": "Pong."
-      },
-      "usage": {
-        "input_tokens": 2,
-        "output_tokens": 1,
-        "cache_creation_input_tokens": 0,
-        "total_tokens": 3
       }
     }
   },
@@ -69,7 +64,8 @@ expression: "canonicalize(serde_json::to_value(events).unwrap())"
       "usage": {
         "input_tokens": 5,
         "output_tokens": 2,
-        "cache_creation_input_tokens": 0
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0
       }
     }
   },
