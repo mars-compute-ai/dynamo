@@ -197,22 +197,26 @@ async fn track_inflight_inference(
     let (parts, body) = response.into_parts();
     // Keep the permit alive until the full response body, including streams,
     // finishes or is dropped.
-    Response::from_parts(
-        parts,
-        Body::new(InflightResponseBody {
-            body,
-            _permit: permit,
-        }),
-    )
+    Response::from_parts(parts, Body::new(InflightResponseBody::new(body, permit)))
 }
 
 /// Preserve framing metadata and trailers while holding the response's admission.
-struct InflightResponseBody {
+pub(super) struct InflightResponseBody<P> {
     body: Body,
-    _permit: InflightPermit,
+    _permit: P,
 }
 
-impl HttpBody for InflightResponseBody {
+impl<P> InflightResponseBody<P> {
+    /// A body that holds `permit` until `body` finishes or is dropped.
+    pub(super) fn new(body: Body, permit: P) -> Self {
+        Self {
+            body,
+            _permit: permit,
+        }
+    }
+}
+
+impl<P: Unpin> HttpBody for InflightResponseBody<P> {
     type Data = Bytes;
     type Error = axum::Error;
 
