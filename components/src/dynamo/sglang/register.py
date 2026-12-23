@@ -739,7 +739,12 @@ async def get_runtime_config(
     bootstrap_host, bootstrap_port = (
         _get_bootstrap_info_for_config(engine) if engine is not None else (None, None)
     )
-    if bootstrap_host and bootstrap_port:
+    # DYN_SGLANG_LATE_BIND_DECODE=1: do not publish the endpoint, so the
+    # PrefillRouter routes decode on this worker's first output (late binding).
+    late_bind = os.environ.get("DYN_SGLANG_LATE_BIND_DECODE", "0").lower() in ("1", "true")
+    if bootstrap_host and bootstrap_port and late_bind:
+        logging.info(f"Late-bound decode: not publishing disaggregated endpoint {bootstrap_host}:{bootstrap_port}")
+    elif bootstrap_host and bootstrap_port:
         runtime_config.set_disaggregated_endpoint(bootstrap_host, bootstrap_port)
         logging.info(
             f"Publishing disaggregated endpoint to discovery: "
