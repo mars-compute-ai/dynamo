@@ -673,6 +673,10 @@ async fn anthropic_messages(
         .as_ref()
         .is_some_and(|t| t.thinking_type == "disabled");
 
+    let effort = MessagesEffort::of(&orig_request).map_err(|message| {
+        AnthropicHandlerError::validation(message).into_marked_response(&mut inflight_guard)
+    })?;
+
     // Convert Anthropic request -> UnifiedRequest -> Chat Completion request
     let unified_request: UnifiedRequest = orig_request.try_into().map_err(|e: anyhow::Error| {
         tracing::error!(
@@ -730,6 +734,9 @@ async fn anthropic_messages(
         prompt_injected_reasoning,
         state.chat_template_defaults(),
     );
+    if let Some(effort) = effort {
+        effort.apply(&mut chat_request);
+    }
 
     let mut request = context.map(|_req| chat_request);
 
@@ -1510,6 +1517,81 @@ fn gate_anthropic_nvext(
     Ok(())
 }
 
+/// A Messages request's `output_config.effort`, carried to the chat request as
+/// the reasoning effort the chat template reads.
+#[derive(Debug, PartialEq)]
+pub(crate) struct MessagesEffort {
+    effort: String,
+    is_thinking_enabled: bool,
+}
+
+impl MessagesEffort {
+    /// The efforts Kimi-K3.1-Pro accepts.
+    const LIST_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    /// The effort that turns thinking off.
+    const EFFORT_NONE: &str = "none";
+    /// Template arguments that turn thinking off in every dialect.
+    const LIST_THINKING_OFF_ARGS: [(&str, bool); 2] =
+        [("enable_thinking", false), ("thinking", false)];
+
+    /// The effort a request states, if any.
+    ///
+    /// # Errors
+    ///
+    /// The client-facing message for an effort outside [`Self::LIST_EFFORTS`].
+    pub(crate) fn of(request: &AnthropicCreateMessageRequest) -> Result<Option<Self>, String> {
+        let Some(effort) = request
+            .output_config
+            .as_ref()
+            .and_then(|config| config.get("effort"))
+            .filter(|effort| !effort.is_null())
+        else {
+            return Ok(None);
+        };
+        let stated = effort
+            .as_str()
+            .map_or_else(|| effort.to_string(), str::to_string);
+        if !effort.is_string() || !Self::LIST_EFFORTS.contains(&stated.as_str()) {
+            return Err(format!(
+                "output_config.effort: Kimi-K3.1-Pro supports 'none', 'minimal', 'low', \
+                 'medium', 'high', 'xhigh', 'max' (default 'max'). Got '{stated}'."
+            ));
+        }
+        let is_thinking_enabled = request
+            .thinking
+            .as_ref()
+            .is_some_and(|thinking| thinking.thinking_type == "enabled");
+        Ok(Some(Self {
+            effort: stated,
+            is_thinking_enabled,
+        }))
+    }
+
+    /// Put the effort into the chat request's template arguments: `none`
+    /// without thinking enabled turns thinking off, any other effort becomes
+    /// `reasoning_effort`.
+    pub(crate) fn apply(self, request: &mut NvCreateChatCompletionRequest) {
+        let args = request
+            .chat_template_args
+            .get_or_insert_with(Default::default);
+        if self.effort == Self::EFFORT_NONE && !self.is_thinking_enabled {
+            args.remove("reasoning_effort");
+            for (key, value) in Self::LIST_THINKING_OFF_ARGS {
+                args.insert(key.to_string(), serde_json::Value::Bool(value));
+            }
+            args.insert(
+                "thinking_mode".to_string(),
+                serde_json::Value::String("disabled".to_string()),
+            );
+            return;
+        }
+        args.insert(
+            "reasoning_effort".to_string(),
+            serde_json::Value::String(self.effort),
+        );
+    }
+}
+
 fn apply_anthropic_template_args(
     request: &mut NvCreateChatCompletionRequest,
     prompt_injected_reasoning: bool,
@@ -1775,6 +1857,84 @@ pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn effort_of(extra: serde_json::Value) -> Result<Option<MessagesEffort>, String> {
+        let mut value = serde_json::json!({
+            "model": "kimi-k3.1-pro",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        if let (Some(map), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+            map.extend(extra.clone());
+        }
+        let request: AnthropicCreateMessageRequest =
+            serde_json::from_value(value).expect("messages request");
+        MessagesEffort::of(&request)
+    }
+
+    fn chat_args(effort: MessagesEffort) -> std::collections::HashMap<String, serde_json::Value> {
+        let mut request: NvCreateChatCompletionRequest =
+            serde_json::from_value(serde_json::json!({
+                "model": "kimi-k3.1-pro",
+                "messages": [{"role": "user", "content": "hi"}],
+                "chat_template_args": {"enable_thinking": true},
+            }))
+            .expect("chat request");
+        effort.apply(&mut request);
+        request.chat_template_args.unwrap_or_default()
+    }
+
+    #[test]
+    fn messages_effort_becomes_reasoning_effort() {
+        assert_eq!(effort_of(serde_json::json!({})), Ok(None));
+        let effort = effort_of(serde_json::json!({"output_config": {"effort": "low"}}))
+            .expect("valid effort")
+            .expect("stated effort");
+        let args = chat_args(effort);
+        assert_eq!(
+            args.get("reasoning_effort"),
+            Some(&serde_json::json!("low"))
+        );
+        assert_eq!(args.get("enable_thinking"), Some(&serde_json::json!(true)));
+    }
+
+    #[test]
+    fn messages_effort_none_turns_thinking_off_unless_enabled() {
+        let effort = effort_of(serde_json::json!({"output_config": {"effort": "none"}}))
+            .expect("valid effort")
+            .expect("stated effort");
+        let args = chat_args(effort);
+        assert_eq!(args.get("reasoning_effort"), None);
+        assert_eq!(args.get("enable_thinking"), Some(&serde_json::json!(false)));
+        assert_eq!(args.get("thinking"), Some(&serde_json::json!(false)));
+        assert_eq!(
+            args.get("thinking_mode"),
+            Some(&serde_json::json!("disabled"))
+        );
+        let effort = effort_of(serde_json::json!({
+            "output_config": {"effort": "none"},
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+        }))
+        .expect("valid effort")
+        .expect("stated effort");
+        let args = chat_args(effort);
+        assert_eq!(
+            args.get("reasoning_effort"),
+            Some(&serde_json::json!("none"))
+        );
+    }
+
+    #[test]
+    fn messages_effort_outside_the_list_is_refused() {
+        let message = effort_of(serde_json::json!({"output_config": {"effort": "turbo"}}))
+            .expect_err("unknown effort");
+        assert_eq!(
+            message,
+            "output_config.effort: Kimi-K3.1-Pro supports 'none', 'minimal', 'low', 'medium', \
+             'high', 'xhigh', 'max' (default 'max'). Got 'turbo'."
+        );
+        assert!(effort_of(serde_json::json!({"output_config": {"effort": 3}})).is_err());
+    }
     use crate::protocols::common::extensions::parse_nvext;
 
     fn request_with_nvext() -> AnthropicCreateMessageRequest {
