@@ -52,7 +52,7 @@ from .sglang_prepost import (
     preprocess_chat_request,
     resolve_skip_special_tokens,
 )
-from .sglang_kimi_k3 import KimiK3Request
+from .sglang_kimi_k3 import KimiK3Request, KimiK3Usage
 from .sglang_prompt_renderer import (
     KimiK3PromptRenderer,
     PromptRenderer,
@@ -1054,6 +1054,7 @@ class SglangProcessor:
             _validate_requested_token_budget(
                 len(tokens), stop_conditions.get("max_tokens"), self.token_budget
             )
+        kimi_k3_usage = KimiK3Usage(tokens if self.is_kimi_k3(request) else [])
         token_count = 0
         post_proc_total_ms = 0.0
         created_ts = int(time.time())
@@ -1160,7 +1161,7 @@ class SglangProcessor:
                         completion_tokens=cumulative_output_tokens,
                         finished=bool(finish_reason or post.locally_finished),
                     ):
-                        dynamo_out["usage"] = usage
+                        dynamo_out["usage"] = kimi_k3_usage.bill(usage)
                     response_nvext: dict[str, Any] = {}
                     effective_stop_reason = (
                         stop_reason
@@ -1224,7 +1225,7 @@ class SglangProcessor:
                     completion_tokens=cumulative_output_tokens,
                     finished=True,
                 ):
-                    data["usage"] = usage
+                    data["usage"] = kimi_k3_usage.bill(usage)
                 cached_tokens = _cached_tokens_from_usage(latest_usage)
                 if cached_tokens is not None:
                     data["llm_metrics"]["cached_tokens"] = cached_tokens

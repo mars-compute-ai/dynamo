@@ -1,9 +1,11 @@
 import asyncio
 import copy
 import os
+import re
 import pytest
+from _routed_engine_fakes import FakeRoutedEngine
 from dynamo.llm.exceptions import InvalidArgument
-from dynamo.frontend.sglang_kimi_k3 import KimiK3Request
+from dynamo.frontend.sglang_kimi_k3 import KimiK3Request, KimiK3Usage
 from dynamo.frontend.sglang_prepost import preprocess_chat_request
 from dynamo.frontend.sglang_processor import SglangProcessor
 from dynamo.frontend.sglang_prompt_renderer import build_prompt_renderer
@@ -237,3 +239,81 @@ def test_thinking_off_prompt_opens_an_empty_think_block(tokenizer):
 def test_thinking_on_prompt_is_unchanged(tokenizer):
     text = prompt_text(tokenizer, chat())
     assert text.endswith('role="assistant"<|sep|><|open|>think<|sep|>')
+
+
+EOS_TOKEN_IDS = [163586]
+MARKER_PATTERN = re.compile(r"(<\|[a-z_]+\|>)")
+
+
+def encode_with_markers(tokenizer, text: str) -> list[int]:
+    """Token ids of model output text, every <|...|> marker as its special token."""
+    list_token_ids = []
+    for piece in MARKER_PATTERN.split(text):
+        if MARKER_PATTERN.fullmatch(piece):
+            list_token_ids.append(tokenizer.convert_tokens_to_ids(piece))
+        elif piece:
+            list_token_ids.extend(tokenizer.encode(piece, add_special_tokens=False))
+    return list_token_ids
+
+
+def serve(
+    tokenizer,
+    request: dict,
+    output: str,
+    map_usage: dict | None = None,
+    batch_tokens: int = 1,
+) -> tuple[list[dict], FakeRoutedEngine]:
+    """The chat chunks the processor yields for a request the engine answers with output."""
+    list_ids = encode_with_markers(tokenizer, output)
+    list_items = []
+    for start in range(0, len(list_ids), batch_tokens):
+        is_last = start + batch_tokens >= len(list_ids)
+        item = {
+            "token_ids": list_ids[start : start + batch_tokens],
+            "finish_reason": "stop" if is_last else None,
+        }
+        if is_last and map_usage is not None:
+            item["completion_usage"] = map_usage
+        list_items.append(item)
+    routed_engine = FakeRoutedEngine(items=list_items)
+    processor = SglangProcessor(
+        tokenizer=tokenizer,
+        routed_engine=routed_engine,
+        tool_call_parser_name=PARSER_NAME,
+        reasoning_parser_name=PARSER_NAME,
+        eos_token_ids=EOS_TOKEN_IDS,
+        prompt_renderer=build_prompt_renderer(
+            tokenizer,
+            tool_call_parser_name=PARSER_NAME,
+            reasoning_parser_name=PARSER_NAME,
+        ),
+        context_length=WINDOW,
+    )
+
+    async def collect() -> list[dict]:
+        return [item async for item in processor.generator(request, context=None)]
+
+    list_envelopes = asyncio.run(collect())
+    return [envelope["data"] for envelope in list_envelopes if "data" in envelope], routed_engine
+
+
+def test_usage_bills_the_prompt_without_stub_and_empty_think_block(tokenizer):
+    request = chat(chat_template_args=dict(THINKING_OFF_ARGS))
+    list_ids = prompt_ids(tokenizer, copy.deepcopy(request))
+    num_prompt = len(list_ids)
+    list_chunks, _ = serve(
+        tokenizer,
+        request,
+        "Hello<|close|>response<|sep|><|close|>message<|sep|>",
+        map_usage={"prompt_tokens": num_prompt, "prompt_tokens_details": {"cached_tokens": num_prompt}},
+    )
+    usage = list_chunks[-1]["usage"]
+    assert usage["prompt_tokens"] == num_prompt - 9
+    assert usage["prompt_tokens_details"]["cached_tokens"] == num_prompt - 9
+    assert usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"]
+
+
+def test_thinking_on_usage_leaves_out_the_stub_only(tokenizer):
+    list_ids = prompt_ids(tokenizer, chat())
+    assert KimiK3Usage.unbilled_tokens(list_ids) == 3
+    assert KimiK3Usage.unbilled_tokens([1, 2, 3]) == 0

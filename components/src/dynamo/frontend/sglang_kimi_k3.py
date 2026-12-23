@@ -252,3 +252,66 @@ class KimiK3Request:
             template_kwargs["thinking"] = False
             template_kwargs["enable_thinking"] = False
             template_kwargs["thinking_mode"] = "disabled"
+
+
+class KimiK3Usage:
+    """Prompt tokens as Kimi-K3.1-Pro's vendor API bills them (T2, R2, KVV prompt_tokens).
+
+    The vendor leaves out of usage the 3-token assistant generation stub that opens the answer,
+    and the 6-token empty think block a thinking-off prompt carries (T1). Cached tokens never
+    exceed the prompt so reported.
+
+    Attributes:
+        num_unbilled: the prompt's tokens usage leaves out
+    """
+
+    LIST_THINKING_OFF_TAIL = (163587, 39964, 163589, 163588, 39964, 163589, 163587, 12092, 163589)
+    NUM_EMPTY_THINK_TOKENS = 6
+    LIST_STUBS = ((163587, 12092, 163589), (163587, 39964, 163589))
+
+    def __init__(self, list_prompt_ids: list[int]) -> None:
+        self.num_unbilled = self.unbilled_tokens(list_prompt_ids)
+
+    @classmethod
+    def unbilled_tokens(cls, list_prompt_ids: list[int]) -> int:
+        """The tokens of a rendered prompt that usage leaves out.
+
+        Args:
+            list_prompt_ids: the prompt as sent to the engine
+
+        Returns:
+            the empty think block's and the generation stub's tokens, when present
+        """
+        num_tail = len(cls.LIST_THINKING_OFF_TAIL)
+        if tuple(list_prompt_ids[-num_tail:]) == cls.LIST_THINKING_OFF_TAIL:
+            return cls.NUM_EMPTY_THINK_TOKENS + len(cls.LIST_STUBS[0])
+        for stub in cls.LIST_STUBS:
+            if tuple(list_prompt_ids[-len(stub) :]) == stub:
+                return len(stub)
+        return 0
+
+    def bill(self, usage: dict[str, Any]) -> dict[str, Any]:
+        """A Chat usage object with the prompt as the vendor bills it.
+
+        Args:
+            usage: the usage the engine's counts give; it is not changed
+
+        Returns:
+            the billed usage
+        """
+        prompt_tokens = usage.get("prompt_tokens")
+        if not isinstance(prompt_tokens, int) or not self.num_unbilled:
+            return usage
+        billed_prompt_tokens = max(0, prompt_tokens - self.num_unbilled)
+        billed = dict(
+            usage,
+            prompt_tokens=billed_prompt_tokens,
+            total_tokens=billed_prompt_tokens + (usage.get("completion_tokens") or 0),
+        )
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+            billed["prompt_tokens_details"] = dict(
+                details,
+                cached_tokens=min(details["cached_tokens"], billed_prompt_tokens),
+            )
+        return billed
