@@ -20,6 +20,7 @@ use http_body::{Frame, SizeHint};
 
 use super::Metrics;
 use super::RouteDoc;
+use super::error_envelope::{ApiSurface, ErrorEnvelope};
 use super::frontend_extension::{
     FrontendExtensionContext, FrontendRouteExtension, FrontendRouteSet,
 };
@@ -98,7 +99,7 @@ async fn unmatched_route_fallback(
 }
 
 /// Returns whether `path` is `namespace` or a route beneath it.
-fn path_within_namespace(path: &str, namespace: &str) -> bool {
+pub(super) fn path_within_namespace(path: &str, namespace: &str) -> bool {
     let namespace = namespace.trim_end_matches('/');
     path.strip_prefix(namespace)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -1812,6 +1813,12 @@ impl HttpServiceConfigBuilder {
                 Some((doc.path().to_owned(), protocol))
             })
             .collect();
+        let anthropic_path: Option<Arc<str>> = anthropic_endpoints_enabled.then(|| {
+            var(HTTP_SVC_ANTHROPIC_PATH_ENV)
+                .unwrap_or_else(|_| super::anthropic::DEFAULT_MESSAGES_PATH.to_string())
+                .into()
+        });
+        let api_surface = ApiSurface::new(anthropic_path.clone());
         let mut inference_router = axum::Router::new();
         for (_, route_docs, route) in endpoint_routes {
             append_route_docs(&mut all_docs, &mut seen_route_docs, route_docs)?;
@@ -1881,13 +1888,7 @@ impl HttpServiceConfigBuilder {
         // inference permit or return `503` while the service is draining.
         let unmatched_router = axum::Router::new()
             .fallback(unmatched_route_fallback)
-            .with_state(UnmatchedRouteState {
-                anthropic_path: anthropic_endpoints_enabled.then(|| {
-                    var(HTTP_SVC_ANTHROPIC_PATH_ENV)
-                        .unwrap_or_else(|_| super::anthropic::DEFAULT_MESSAGES_PATH.to_string())
-                        .into()
-                }),
-            })
+            .with_state(UnmatchedRouteState { anthropic_path })
             .layer(
                 // Use the inference span maker so 404s retain method, URI, and request ID
                 // at the default log level.
@@ -1896,6 +1897,14 @@ impl HttpServiceConfigBuilder {
                     .on_response(on_response),
             );
         let router = router.fallback_service(unmatched_router);
+
+        let router = match ErrorEnvelope::from_env(api_surface.clone()) {
+            Some(envelope) => router.layer(axum::middleware::from_fn_with_state(
+                Arc::new(envelope),
+                ErrorEnvelope::middleware,
+            )),
+            None => router,
+        };
 
         // Echo x-request-id from request to response headers for client correlation
         let router = router.layer(axum::middleware::from_fn(echo_request_id_header));

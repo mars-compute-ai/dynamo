@@ -1561,7 +1561,7 @@ fn anthropic_error_type_for_class(class: ErrorClass) -> &'static str {
     }
 }
 
-fn anthropic_error_type_for_status(status: StatusCode, fallback: &str) -> &str {
+pub(crate) fn anthropic_error_type_for_status(status: StatusCode, fallback: &str) -> &str {
     match status.as_u16() {
         400 => "invalid_request_error",
         401 => "authentication_error",

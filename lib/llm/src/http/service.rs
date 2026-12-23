@@ -31,6 +31,7 @@ mod write_timeout;
 pub mod busy_threshold;
 pub mod disconnect;
 pub mod error;
+mod error_envelope;
 pub mod format_generate;
 pub mod frontend_extension;
 
