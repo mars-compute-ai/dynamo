@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import json
 import os
 import re
 import pytest
@@ -691,3 +692,152 @@ def test_usage_counts_no_thinking_tokens_with_thinking_off(tokenizer):
         map_usage={"prompt_tokens": 40},
     )
     assert list_chunks[-1]["usage"]["completion_tokens_details"] == {"reasoning_tokens": 0}
+
+
+LIST_INCREMENT_KEYS = ("content", "reasoning_content", "tool_calls")
+THINKING_OUTPUT = (
+    "17 times 23 is 391.<|close|>think<|sep|><|open|>response<|sep|>391<|close|>response<|sep|>"
+)
+
+
+def choice_frames(list_chunks: list[dict]) -> list[dict]:
+    """The choices of the frames that carry one."""
+    return [chunk["choices"][0] for chunk in list_chunks if chunk["choices"]]
+
+
+@pytest.mark.parametrize("batch_tokens", [1, 64])
+def test_stream_opens_with_a_role_only_frame(tokenizer, batch_tokens):
+    list_chunks, _ = serve(
+        tokenizer,
+        chat(stream=True, chat_template_args=dict(THINKING_OFF_ARGS)),
+        "Hello there<|close|>response<|sep|>",
+        batch_tokens=batch_tokens,
+    )
+    first = choice_frames(list_chunks)[0]
+    assert first["delta"] == {"role": "assistant", "content": ""}
+    assert first["finish_reason"] is None
+    assert first["logprobs"] is None
+    assert all("role" not in choice["delta"] for choice in choice_frames(list_chunks)[1:])
+
+
+@pytest.mark.parametrize("batch_tokens", [1, 64])
+def test_stream_ends_with_an_empty_delta_and_the_choice_usage(tokenizer, batch_tokens):
+    list_chunks, _ = serve(
+        tokenizer,
+        chat(stream=True, chat_template_args=dict(THINKING_OFF_ARGS)),
+        "Hello there<|close|>response<|sep|>",
+        map_usage={"prompt_tokens": 40, "prompt_tokens_details": {"cached_tokens": 8}},
+        batch_tokens=batch_tokens,
+    )
+    list_choices = choice_frames(list_chunks)
+    end = list_choices[-1]
+    assert end["delta"] == {}
+    assert end["finish_reason"] == "stop"
+    assert [choice["finish_reason"] for choice in list_choices].count("stop") == 1
+    assert end["usage"]["prompt_tokens"] == 40 - 9
+    assert end["usage"]["prompt_tokens_details"]["cached_tokens"] == 8
+    assert end["usage"]["completion_tokens_details"] == {"reasoning_tokens": 0}
+    assert all("usage" not in chunk for chunk in list_chunks)
+    assert all(chunk["choices"] for chunk in list_chunks)
+
+
+def test_stream_summary_frame_only_with_include_usage(tokenizer):
+    request = chat(
+        stream=True,
+        stream_options={"include_usage": True},
+        chat_template_args=dict(THINKING_OFF_ARGS),
+    )
+    list_chunks, _ = serve(
+        tokenizer,
+        request,
+        "Hello there<|close|>response<|sep|>",
+        map_usage={"prompt_tokens": 40},
+    )
+    summary = list_chunks[-1]
+    assert summary["choices"] == []
+    assert summary["usage"] == list_chunks[-2]["choices"][0]["usage"]
+    for key in ("id", "created", "model", "object"):
+        assert summary[key] == list_chunks[0][key]
+    assert all("usage" not in chunk for chunk in list_chunks[:-1])
+
+
+@pytest.mark.parametrize("batch_tokens", [1, 64])
+def test_stream_frames_carry_one_kind_of_increment(tokenizer, batch_tokens):
+    list_chunks, _ = serve(tokenizer, chat(stream=True), THINKING_OUTPUT, batch_tokens=batch_tokens)
+    list_choices = choice_frames(list_chunks)
+    list_kinds = []
+    for choice in list_choices[1:-1]:
+        list_present = [key for key in LIST_INCREMENT_KEYS if key in choice["delta"]]
+        assert len(list_present) == 1, choice
+        list_kinds.append(list_present[0])
+    boundary = next(
+        position
+        for position, choice in enumerate(list_choices)
+        if choice["delta"].get("reasoning_content") == ""
+    )
+    assert all(
+        not choice["delta"].get("content") for choice in list_choices[:boundary]
+    ), list_choices
+    assert all(
+        "reasoning_content" not in choice["delta"] for choice in list_choices[boundary + 1 :]
+    )
+    assert "".join(choice["delta"].get("content") or "" for choice in list_choices) == "391"
+
+
+@pytest.mark.parametrize("batch_tokens", [1, 64])
+def test_stream_tool_call_header_has_empty_arguments(tokenizer, batch_tokens):
+    request = chat(
+        stream=True,
+        tools=[weather_tool()],
+        tool_choice="auto",
+        chat_template_args=dict(THINKING_OFF_ARGS),
+    )
+    list_chunks, _ = serve(tokenizer, request, WEATHER_CALL_OUTPUT, batch_tokens=batch_tokens)
+    list_calls = [
+        call
+        for choice in choice_frames(list_chunks)
+        for call in choice["delta"].get("tool_calls") or []
+    ]
+    header = list_calls[0]
+    assert header["function"] == {"name": "get_weather", "arguments": ""}
+    assert header["type"] == "function" and header["id"]
+    assert all(set(call) == {"index", "function"} for call in list_calls[1:])
+    assert all(set(call["function"]) == {"arguments"} for call in list_calls[1:])
+    arguments = "".join(call["function"]["arguments"] for call in list_calls)
+    assert json.loads(arguments) == {"city": "Paris"}
+    assert choice_frames(list_chunks)[-1]["finish_reason"] == "tool_calls"
+
+
+@pytest.mark.parametrize("batch_tokens", [1, 5, 64])
+def test_stream_internal_content_never_empty_and_complete(tokenizer, batch_tokens):
+    list_chunks, _ = serve(
+        tokenizer,
+        internal_request(),
+        THINKING_OUTPUT,
+        batch_tokens=batch_tokens,
+    )
+    list_choices = choice_frames(list_chunks)
+    assert list_choices[0]["internal_content"] == [
+        {"token_ids": [163587, 39964, 163589], "logprobs": [-9999.0] * 3}
+    ]
+    list_ids = []
+    for choice in list_choices:
+        if any(choice["delta"].get(key) for key in LIST_INCREMENT_KEYS):
+            assert choice.get("internal_content"), choice
+        for part in choice.get("internal_content") or []:
+            assert part["token_ids"]
+            assert len(part["token_ids"]) == len(part["logprobs"])
+            list_ids.extend(part["token_ids"])
+    assert list_ids == [163587, 39964, 163589] + encode_with_markers(tokenizer, THINKING_OUTPUT)
+
+
+def test_non_streamed_answer_keeps_its_chunks(tokenizer):
+    list_chunks, _ = serve(
+        tokenizer,
+        chat(chat_template_args=dict(THINKING_OFF_ARGS)),
+        "Hello there<|close|>response<|sep|>",
+        map_usage={"prompt_tokens": 40},
+    )
+    assert list_chunks[0]["choices"][0]["delta"].get("role") == "assistant"
+    assert list_chunks[0]["choices"][0]["delta"].get("content")
+    assert "usage" in list_chunks[-1]

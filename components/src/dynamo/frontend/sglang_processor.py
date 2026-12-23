@@ -56,6 +56,7 @@ from .sglang_kimi_k3 import (
     KimiK3AnswerGate,
     KimiK3InternalContent,
     KimiK3Request,
+    KimiK3StreamFrames,
     KimiK3Usage,
 )
 from .sglang_prompt_renderer import (
@@ -1043,7 +1044,59 @@ class SglangProcessor:
         post: SglangStreamingPostProcessor,
         context: Any | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
-        """Shared streaming logic for both single-process and pool paths."""
+        """Shared streaming logic for both single-process and pool paths.
+
+        A streamed Kimi-K3 Chat answer goes out in the vendor's frames (KimiK3StreamFrames).
+        """
+        if not self.is_kimi_k3(request):
+            async for item in self._generate_chunks(
+                request_id, request, dynamo_preproc, tokens, post, None, context=context
+            ):
+                yield item
+            return
+        kimi_k3_usage = KimiK3Usage(tokens)
+        if not KimiK3StreamFrames.applies(request, KimiK3Request.protocol_of(context)):
+            async for item in self._generate_chunks(
+                request_id,
+                request,
+                dynamo_preproc,
+                tokens,
+                post,
+                kimi_k3_usage,
+                context=context,
+            ):
+                yield item
+            return
+        stream_options = request.get("stream_options")
+        stream_options = stream_options if isinstance(stream_options, dict) else {}
+        frames = KimiK3StreamFrames(
+            kimi_k3_usage,
+            include_usage=bool(stream_options.get("include_usage")),
+            is_internal=KimiK3InternalContent.is_requested(request),
+        )
+        async for item in self._generate_chunks(
+            request_id,
+            KimiK3StreamFrames.engine_request(request),
+            dynamo_preproc,
+            tokens,
+            post,
+            kimi_k3_usage,
+            context=context,
+        ):
+            for envelope in frames.envelopes(item):
+                yield envelope
+
+    async def _generate_chunks(
+        self,
+        request_id: str,
+        request: dict[str, Any],
+        dynamo_preproc: dict[str, Any],
+        tokens: list[int],
+        post: SglangStreamingPostProcessor,
+        kimi_k3_usage: KimiK3Usage | None,
+        context: Any | None = None,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """The processor's chat chunks; kimi_k3_usage is given for a Kimi-K3 request."""
         if (
             self.context_length is not None
             and not dynamo_preproc.get("multi_modal_data")
@@ -1066,7 +1119,6 @@ class SglangProcessor:
         if is_kimi_k3:
             # Stop strings match the answer only; the engine would match thinking too.
             dynamo_preproc["stop_conditions"]["stop"] = []
-        kimi_k3_usage = KimiK3Usage(tokens) if is_kimi_k3 else None
         internal_content = (
             KimiK3InternalContent(tokens)
             if is_kimi_k3 and KimiK3InternalContent.is_requested(request)
