@@ -801,21 +801,16 @@ fn ends_on_a_finished_value(trimmed: &str) -> bool {
         || tail.ends_with("null")
 }
 
-/// Preserve a matched string stop without confusing token stops with delimiters.
+/// The Messages stop fields of a finish reason. A stop-sequence hit is answered
+/// `end_turn` with no `stop_sequence`, as Kimi-K3.1-Pro's vendor API does (MC-34).
 pub(super) fn anthropic_stop_fields(
     finish_reason: &dynamo_protocols::types::FinishReason,
-    stop_reason: Option<&serde_json::Value>,
+    _stop_reason: Option<&serde_json::Value>,
 ) -> (AnthropicStopReason, Option<String>) {
     use dynamo_protocols::types::FinishReason;
 
     match finish_reason {
-        FinishReason::Stop => match stop_reason.and_then(serde_json::Value::as_str) {
-            Some(sequence) => (
-                AnthropicStopReason::StopSequence,
-                Some(sequence.to_string()),
-            ),
-            None => (AnthropicStopReason::EndTurn, None),
-        },
+        FinishReason::Stop => (AnthropicStopReason::EndTurn, None),
         FinishReason::Length => (AnthropicStopReason::MaxTokens, None),
         FinishReason::ToolCalls | FinishReason::FunctionCall => {
             (AnthropicStopReason::ToolUse, None)
@@ -991,15 +986,10 @@ mod tests {
             (
                 "stop",
                 serde_json::json!("</answer>"),
-                "stop_sequence",
-                Some("</answer>"),
+                "end_turn",
+                None::<&str>,
             ),
-            (
-                "stop",
-                serde_json::json!("\n\nHuman:"),
-                "stop_sequence",
-                Some("\n\nHuman:"),
-            ),
+            ("stop", serde_json::json!("\n\nHuman:"), "end_turn", None),
             ("stop", serde_json::json!(42), "end_turn", None),
             ("length", serde_json::json!("</answer>"), "max_tokens", None),
             (

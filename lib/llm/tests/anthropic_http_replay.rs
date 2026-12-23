@@ -184,8 +184,8 @@ async fn matched_stop_sequence_reaches_messages_without_client_opt_in(
                 assert!(body.get("nvext").is_none());
                 body
             };
-            assert_eq!(stop_fields["stop_reason"], "stop_sequence");
-            assert_eq!(stop_fields["stop_sequence"], "</answer>");
+            assert_eq!(stop_fields["stop_reason"], "end_turn");
+            assert_eq!(stop_fields["stop_sequence"], Value::Null);
             let requests = svc.engine.take_requests().await;
             let nvext = requests[0].nvext.as_ref().unwrap();
             assert_eq!(

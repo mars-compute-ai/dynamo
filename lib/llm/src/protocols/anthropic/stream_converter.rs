@@ -1601,14 +1601,14 @@ mod tests {
             (
                 FinishReason::Stop,
                 Some(serde_json::json!("</answer>")),
-                "stop_sequence",
-                Some("</answer>"),
+                "end_turn",
+                None::<&str>,
             ),
             (
                 FinishReason::Stop,
                 Some(serde_json::json!("\n\nHuman:")),
-                "stop_sequence",
-                Some("\n\nHuman:"),
+                "end_turn",
+                None,
             ),
             (FinishReason::Stop, None, "end_turn", None),
             (
@@ -1744,7 +1744,7 @@ mod tests {
                     .find(|event| event["type"] == "message_delta")
                     .unwrap();
                 assert_eq!(
-                    terminal["delta"]["stop_reason"], "stop_sequence",
+                    terminal["delta"]["stop_reason"], "end_turn",
                     "{parser}: {text}"
                 );
                 assert_eq!(
