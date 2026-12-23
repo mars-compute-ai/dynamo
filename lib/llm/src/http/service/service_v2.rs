@@ -20,16 +20,19 @@ use http_body::{Frame, SizeHint};
 
 use super::Metrics;
 use super::RouteDoc;
+use super::busy_refusal::BusyRefusal;
 use super::error_envelope::{ApiSurface, ErrorEnvelope};
 use super::frontend_extension::{
     FrontendExtensionContext, FrontendRouteExtension, FrontendRouteSet,
 };
 use super::gateway_auth::GatewayAuth;
+use super::keep_alive::{KeepAlive, KeepAliveApi};
 use super::metrics;
 use super::metrics::{
     register_frontend_metrics_start_time_metric, register_lora_allocation_metrics,
     register_model_ready_metric,
 };
+use super::poison_guard::PoisonGuard;
 use super::provider_headers::ProviderHeaders;
 use super::request_admission::RequestAdmission;
 use super::worker_metrics::register_worker_metrics;
@@ -1827,6 +1830,20 @@ impl HttpServiceConfigBuilder {
             append_route_docs(&mut all_docs, &mut seen_route_docs, route_docs)?;
             inference_router = inference_router.merge(route);
         }
+        if let Some(refusal) = BusyRefusal::from_env(api_surface.clone()) {
+            inference_router = inference_router.layer(axum::middleware::from_fn_with_state(
+                Arc::new(refusal),
+                BusyRefusal::middleware,
+            ));
+        }
+        if let Some(guard) =
+            PoisonGuard::from_env(api_surface.clone(), super::openai::get_body_limit())
+        {
+            inference_router = inference_router.layer(axum::middleware::from_fn_with_state(
+                Arc::new(guard),
+                PoisonGuard::middleware,
+            ));
+        }
         if let Some(admission) = RequestAdmission::from_env(api_surface.clone())? {
             inference_router = inference_router.layer(axum::middleware::from_fn_with_state(
                 Arc::new(admission),
@@ -1930,6 +1947,37 @@ impl HttpServiceConfigBuilder {
             )),
             None => router,
         };
+
+        // Outside the deployment headers and error envelope, so the early headers are not held
+        // back for usage headers and a late answer is already in its protocol's shape.
+        let list_keep_alive_paths = [
+            (
+                HTTP_SVC_CHAT_PATH_ENV,
+                "/v1/chat/completions",
+                KeepAliveApi::Chat,
+            ),
+            (
+                HTTP_SVC_RESPONSES_PATH_ENV,
+                "/v1/responses",
+                KeepAliveApi::Responses,
+            ),
+        ]
+        .into_iter()
+        .map(|(env, default, api)| (var(env).unwrap_or_else(|_| default.to_string()), api))
+        .chain(
+            api_surface
+                .anthropic_path()
+                .map(|path| (path.to_owned(), KeepAliveApi::Messages)),
+        )
+        .collect();
+        let router =
+            match KeepAlive::from_env(list_keep_alive_paths, super::openai::get_body_limit()) {
+                Some(keep) => router.layer(axum::middleware::from_fn_with_state(
+                    Arc::new(keep),
+                    KeepAlive::middleware,
+                )),
+                None => router,
+            };
 
         let list_probe_paths = [
             (HTTP_SVC_HEALTH_PATH_ENV, "/health"),
