@@ -764,6 +764,16 @@ def test_history_tool_call_arguments_render_as_sent(tokenizer, arguments, fragme
     assert fragment in _prompt_text(tokenizer, request)
 
 
+def test_tool_declarations_carry_only_what_was_sent(tokenizer):
+    sent = _tool("get_weather")
+    strict = copy.deepcopy(sent)
+    strict["function"]["name"] = "get_time"
+    strict["function"]["strict"] = True
+    prompt = _prompt_text(tokenizer, chat(tools=[sent, strict]))
+    assert '"description":null' not in prompt
+    assert prompt.count('"strict"') == 1
+
+
 
 def test_required_with_only_system_message_tools_uses_the_tool_envelope(tokenizer):
     request = chat(

@@ -512,6 +512,33 @@ def _filter_template_tools(
     return [tool.model_dump() for tool in sglang_tools]
 
 
+def _drop_unsent_function_keys(
+    template_tools: list[dict[str, Any]], list_sent: Any  # noqa: ANN401 -- any parsed JSON
+) -> None:
+    """Drop the function keys conversion defaults (``strict``, ``description``, ...) but the
+    client did not send.
+
+    The K3 encoder declares each tool as sent, so a defaulted ``strict: false`` or
+    ``description: null`` would add prompt tokens the client never sent.
+
+    Args:
+        template_tools: the tools for the template, changed in place
+        list_sent: the request's tools
+    """
+    map_sent_keys = {
+        tool["function"].get("name"): set(tool["function"])
+        for tool in (list_sent if isinstance(list_sent, list) else [])
+        if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+    }
+    for tool in template_tools:
+        function = tool.get("function")
+        if not isinstance(function, dict) or function.get("name") not in map_sent_keys:
+            continue
+        set_sent = map_sent_keys[function["name"]]
+        for key in [key for key in function if key != "name" and key not in set_sent]:
+            del function[key]
+
+
 def _with_thinking_template_kwargs(
     request: dict[str, Any],
     default_thinking_mode: str | None = None,
@@ -919,6 +946,8 @@ def preprocess_chat_request(
         exclude_tools_when_tool_choice_none=exclude_tools_when_tool_choice_none,
         filter_named_choice=not kimi_k3_bridge,
     )
+    if kimi_k3_bridge and template_tools:
+        _drop_unsent_function_keys(template_tools, catalog or request.get("tools"))
 
     prompt_token_ids = prompt_renderer.render(
         request,
