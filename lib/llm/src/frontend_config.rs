@@ -33,6 +33,10 @@ pub(crate) static ACCEPT_RAW_HISTORY_TOOL_ARGUMENTS: LazyLock<bool> =
 pub(crate) static THINKING_TYPE_DEFAULT_ENABLED: LazyLock<bool> =
     LazyLock::new(|| env_is_truthy(env_llm::DYN_THINKING_TYPE_DEFAULT_ENABLED));
 
+/// Process-wide policy: a Chat `thinking.effort` outranks `reasoning_effort`.
+pub(crate) static THINKING_EFFORT_FIRST: LazyLock<bool> =
+    LazyLock::new(|| env_is_truthy(env_llm::DYN_THINKING_EFFORT_FIRST));
+
 /// Metrics naming controls for frontend-owned services.
 ///
 /// Contains the optional metric name prefix resolved from `--metrics-prefix` or
