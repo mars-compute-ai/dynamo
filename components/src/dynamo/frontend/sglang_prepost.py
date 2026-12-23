@@ -268,6 +268,19 @@ def convert_tools(
     return sglang_tools
 
 
+def _system_message_tools(messages: list[Any]) -> list[dict[str, Any]]:
+    """The tools declared on system messages (MC-11/13), in order."""
+    return [
+        tool
+        for message in messages
+        if isinstance(message, dict)
+        and message.get("role") == "system"
+        and isinstance(message.get("tools"), list)
+        for tool in message["tools"]
+        if isinstance(tool, dict)
+    ]
+
+
 def _with_system_message_tools(
     sglang_tools: list[SglangTool] | None, messages: list[Any]
 ) -> list[SglangTool] | None:
@@ -280,15 +293,7 @@ def _with_system_message_tools(
     Returns:
         all callable tools, or the request tools when no system message declares any
     """
-    list_declared = [
-        tool
-        for message in messages
-        if isinstance(message, dict)
-        and message.get("role") == "system"
-        and isinstance(message.get("tools"), list)
-        for tool in message["tools"]
-        if isinstance(tool, dict)
-    ]
+    list_declared = _system_message_tools(messages)
     if not list_declared:
         return sglang_tools
     return (sglang_tools or []) + (convert_tools(list_declared) or [])
@@ -574,8 +579,13 @@ def build_tool_call_guided_decoding(
     structural_tag_mode: str = "off",
     structural_tag_scope: str = "auto",
     structural_tag_schema: str = "auto",
+    raw_tools: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
-    """Build native-SGLang-like tool call constraints for guided decoding."""
+    """Build native-SGLang-like tool call constraints for guided decoding.
+
+    ``raw_tools`` replaces the request's ``tools`` as the callable tools, for
+    a model that also takes tools declared on system messages.
+    """
     if not sglang_tools:
         return None
 
@@ -612,7 +622,8 @@ def build_tool_call_guided_decoding(
         if tool_choice == "auto"
         else "other"
     )
-    raw_tools = request.get("tools") or []
+    if raw_tools is None:
+        raw_tools = request.get("tools") or []
     attempt_structural_tag = should_attempt_structural_tag(
         mode=structural_tag_mode,
         scope=structural_tag_scope,
@@ -939,6 +950,11 @@ def preprocess_chat_request(
         structural_tag_scope=structural_tag_scope,
         structural_tag_schema=structural_tag_schema,
         tokenizer=tokenizer,
+        raw_tools=(
+            (request.get("tools") or []) + _system_message_tools(messages)
+            if kimi_k3_bridge
+            else None
+        ),
     )
     # This path also never reads the legacy guided_json / guided_regex /
     # guided_grammar / guided_choice fields at all, so those are dropped silently

@@ -723,3 +723,38 @@ def test_system_message_tools_satisfy_required_and_reach_the_grammar(tokenizer):
     prompt = tokenizer.decode(result.prompt_token_ids)
     assert prompt.count("get_weather") == 1
     prompt_ids(tokenizer, without_tools)
+
+
+def test_required_with_only_system_message_tools_uses_the_tool_envelope(tokenizer):
+    request = chat(
+        messages=[
+            {"role": "system", "content": "", "tools": [_tool("get_weather")]},
+            {"role": "user", "content": "weather in Paris?"},
+        ],
+        tool_choice="required",
+    )
+    with_request_tools = copy.deepcopy(request)
+    with_request_tools["messages"][0].pop("tools")
+    with_request_tools["messages"][0]["content"] = "You are helpful."
+    with_request_tools["tools"] = [_tool("get_weather")]
+    list_results = []
+    for each in (request, with_request_tools):
+        KimiK3Request().adapt(each)
+        list_results.append(
+            preprocess_chat_request(
+                each,
+                tokenizer=tokenizer,
+                tool_call_parser_name=PARSER_NAME,
+                reasoning_parser_name=PARSER_NAME,
+                structural_tag_mode="on",
+                prompt_renderer=build_prompt_renderer(
+                    tokenizer,
+                    tool_call_parser_name=PARSER_NAME,
+                    reasoning_parser_name=PARSER_NAME,
+                ),
+            )
+        )
+    dynamic, declared = list_results
+    assert dynamic.guided_decoding is not None
+    assert set(dynamic.guided_decoding) == set(declared.guided_decoding)
+    assert "get_weather" in str(dynamic.guided_decoding)
