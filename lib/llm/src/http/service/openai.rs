@@ -46,7 +46,7 @@ use super::{
         monitor_for_disconnects_with_error_signal, monitor_for_responses_disconnects,
     },
     error::{ContextLengthDetails, HttpError, Protocol, invalid_argument, public_message_for},
-    metadata::{attach_x_request_id, extract_metadata_from_http},
+    metadata::{RequestProtocol, attach_x_request_id, extract_metadata_from_http},
     metrics::{
         CancellationLabels, Endpoint, ErrorType, EventConverter,
         process_chat_response_and_observe_metrics,
@@ -2828,6 +2828,7 @@ async fn handler_chat_completions(
         };
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
     attach_derived_session_affinity(&mut request, SessionApi::Chat, &body);
+    RequestProtocol::Chat.mark(&mut request);
     if let Some(captured) = crate::request_trace::payload::capture_http_headers(&headers) {
         request.insert(
             crate::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,
@@ -5016,6 +5017,7 @@ async fn handler_responses(
         })?;
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
     attach_derived_session_affinity(&mut request, SessionApi::Responses, &body);
+    RequestProtocol::Responses.mark(&mut request);
     if let Some(captured) = crate::request_trace::payload::capture_http_headers(&headers) {
         request.insert(
             crate::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,

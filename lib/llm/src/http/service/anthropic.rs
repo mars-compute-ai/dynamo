@@ -70,7 +70,7 @@ use super::error::{
     ClientErrorAction, Protocol, SanitizedError, anthropic_context_length_message,
     find_canonical_error_in_chain, http_action_for_error, invalid_argument, public_message_for,
 };
-use super::metadata::{attach_x_request_id, extract_metadata_from_http};
+use super::metadata::{RequestProtocol, attach_x_request_id, extract_metadata_from_http};
 use super::openai::{get_body_limit, get_or_create_request_id, warn_nvext_disabled};
 
 mod validation;
@@ -538,6 +538,7 @@ async fn handler_anthropic_messages(
     }
     super::openai::attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
     super::openai::attach_derived_session_affinity(&mut request, SessionApi::Messages, &raw_body);
+    RequestProtocol::Messages.mark(&mut request);
     let response_headers = ResponseHeaders::default();
     if !streaming || state.streaming_backend_error_check() != BackendErrorCheck::Skip {
         request.insert(RESPONSE_HEADERS_CONTEXT_KEY, response_headers.clone());
@@ -1155,6 +1156,7 @@ impl EngineTokenCount {
         let mut request =
             Context::with_id_and_metadata(message_request, self.request_id.clone(), metadata);
         attach_x_request_id(&mut request, &self.headers);
+        RequestProtocol::Messages.mark(&mut request);
         request.insert_metadata(Self::METADATA_RENDER_ONLY, Self::RENDER_ONLY_COUNT_TOKENS);
         let metric_model = self
             .state
