@@ -30,6 +30,7 @@ from dynamo.llm.exceptions import InvalidArgument
 
 from .responses_history import responses_history_recipients, responses_tools_request
 from .sglang_kimi_k3 import KimiK3AnswerGate, KimiK3Request
+from .sglang_kimi_k3_schema import ToolSchema
 from .sglang_prompt_renderer import (
     KimiK3PromptRenderer,
     PromptRenderer,
@@ -218,7 +219,9 @@ def _effective_reasoning_parser_name(
     tool_choice = request.get("tool_choice", "auto")
     needs_tool_boundary = (
         force_reasoning
-        and bool(request.get("tools"))
+        and bool(
+            request.get("tools") or _system_message_tools(request.get("messages") or [])
+        )
         and (tool_choice == "required" or _is_named_tool_choice(tool_choice))
     )
     return (
@@ -267,7 +270,40 @@ def convert_tools(
     return sglang_tools
 
 
-def _materialize_messages(messages: list[Any]) -> list[dict[str, Any]]:
+def _system_message_tools(messages: list[Any]) -> list[dict[str, Any]]:
+    """The tools declared on system messages (MC-11/13), in order."""
+    return [
+        tool
+        for message in messages
+        if isinstance(message, dict)
+        and message.get("role") == "system"
+        and isinstance(message.get("tools"), list)
+        for tool in message["tools"]
+        if isinstance(tool, dict)
+    ]
+
+
+def _with_system_message_tools(
+    sglang_tools: list[SglangTool] | None, messages: list[Any]
+) -> list[SglangTool] | None:
+    """Request tools followed by the tools declared on system messages (MC-11/13).
+
+    Args:
+        sglang_tools: the converted request tools
+        messages: the request messages
+
+    Returns:
+        all callable tools, or the request tools when no system message declares any
+    """
+    list_declared = _system_message_tools(messages)
+    if not list_declared:
+        return sglang_tools
+    return (sglang_tools or []) + (convert_tools(list_declared) or [])
+
+
+def _materialize_messages(
+    messages: list[Any], *, parse_tool_call_arguments: bool = True
+) -> list[dict[str, Any]]:
     """Convert message objects to plain dicts for apply_chat_template.
 
     Returns deep-copied dicts so subsequent in-place normalization (e.g.
@@ -283,7 +319,8 @@ def _materialize_messages(messages: list[Any]) -> list[dict[str, Any]]:
             normalized.append(copy.deepcopy(msg))
         else:
             normalized.append(copy.deepcopy(dict(msg)))
-    _normalize_assistant_tool_call_arguments(normalized)
+    if parse_tool_call_arguments:
+        _normalize_assistant_tool_call_arguments(normalized)
     return normalized
 
 
@@ -477,6 +514,33 @@ def _filter_template_tools(
     return [tool.model_dump() for tool in sglang_tools]
 
 
+def _drop_unsent_function_keys(
+    template_tools: list[dict[str, Any]], list_sent: Any  # noqa: ANN401 -- any parsed JSON
+) -> None:
+    """Drop the function keys conversion defaults (``strict``, ``description``, ...) but the
+    client did not send.
+
+    The K3 encoder declares each tool as sent, so a defaulted ``strict: false`` or
+    ``description: null`` would add prompt tokens the client never sent.
+
+    Args:
+        template_tools: the tools for the template, changed in place
+        list_sent: the request's tools
+    """
+    map_sent_keys = {
+        tool["function"].get("name"): set(tool["function"])
+        for tool in (list_sent if isinstance(list_sent, list) else [])
+        if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+    }
+    for tool in template_tools:
+        function = tool.get("function")
+        if not isinstance(function, dict) or function.get("name") not in map_sent_keys:
+            continue
+        set_sent = map_sent_keys[function["name"]]
+        for key in [key for key in function if key != "name" and key not in set_sent]:
+            del function[key]
+
+
 def _with_thinking_template_kwargs(
     request: dict[str, Any],
     default_thinking_mode: str | None = None,
@@ -547,8 +611,13 @@ def build_tool_call_guided_decoding(
     structural_tag_mode: str = "off",
     structural_tag_scope: str = "auto",
     structural_tag_schema: str = "auto",
+    raw_tools: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
-    """Build native-SGLang-like tool call constraints for guided decoding."""
+    """Build native-SGLang-like tool call constraints for guided decoding.
+
+    ``raw_tools`` replaces the request's ``tools`` as the callable tools, for
+    a model that also takes tools declared on system messages.
+    """
     if not sglang_tools:
         return None
 
@@ -585,7 +654,8 @@ def build_tool_call_guided_decoding(
         if tool_choice == "auto"
         else "other"
     )
-    raw_tools = request.get("tools") or []
+    if raw_tools is None:
+        raw_tools = request.get("tools") or []
     attempt_structural_tag = should_attempt_structural_tag(
         mode=structural_tag_mode,
         scope=structural_tag_scope,
@@ -612,6 +682,12 @@ def build_tool_call_guided_decoding(
                 if tool.function.name == sglang_tool_choice.function.name
             ]
         tool_call_parser_name = _normalize_sglang_parser_name(tool_call_parser_name)
+        if tool_call_parser_name == "kimi_k3":
+            for tool in guidance_tools or []:
+                if isinstance(tool.function.parameters, dict):
+                    tool.function.parameters = ToolSchema.grammar_schema(
+                        tool.function.parameters
+                    )
         try:
             parser = FunctionCallParser(
                 tools=guidance_tools,
@@ -783,7 +859,19 @@ def preprocess_chat_request(
         request = responses_tools_request(request, resolved_responses_template)
     request = _with_thinking_template_kwargs(request, default_thinking_mode)
     legacy_guidance = legacy_guided_decoding(request)
-    messages = _materialize_messages(request.get("messages", []))
+    if prompt_renderer is None:
+        prompt_renderer = build_prompt_renderer(
+            tokenizer,
+            tool_call_parser_name=tool_call_parser_name,
+            reasoning_parser_name=reasoning_parser_name,
+        )
+    prompt_renderer = resolve_prompt_renderer(prompt_renderer, request)
+    kimi_k3_bridge = isinstance(prompt_renderer, KimiK3PromptRenderer)
+    # K3's encoder reads history arguments as sent: a JSON object string keeps its
+    # literal values, and any other string renders as a raw block.
+    messages = _materialize_messages(
+        request.get("messages", []), parse_tool_call_arguments=not kimi_k3_bridge
+    )
     # Materialization copied caller-owned messages. Restore Responses phases by
     # assistant ordinal, including tool-only messages, before template rendering.
     recipients = responses_history_recipients(request.get("responses_history_phases"))
@@ -793,14 +881,6 @@ def preprocess_chat_request(
         if recipient := recipients.get(str(index)):
             message["recipient"] = recipient
 
-    if prompt_renderer is None:
-        prompt_renderer = build_prompt_renderer(
-            tokenizer,
-            tool_call_parser_name=tool_call_parser_name,
-            reasoning_parser_name=reasoning_parser_name,
-        )
-    prompt_renderer = resolve_prompt_renderer(prompt_renderer, request)
-    kimi_k3_bridge = isinstance(prompt_renderer, KimiK3PromptRenderer)
     if kimi_k3_bridge and _is_named_tool_choice(request.get("tool_choice")):
         # K3's encoder cannot express a named choice. Its Rust formatter disables
         # thinking and emits a typed ``tool-choice`` XTML system message; the
@@ -829,6 +909,11 @@ def preprocess_chat_request(
 
     # Convert tools to SGLang format (done once, shared with parser creation)
     sglang_tools = convert_tools(request.get("tools"))
+    # The prompt carries only request tools in its tool section; K3 renders
+    # tools declared on system messages in place, and the model may call them.
+    request_sglang_tools = sglang_tools
+    if kimi_k3_bridge:
+        sglang_tools = _with_system_message_tools(sglang_tools, messages)
 
     # Reject a forced tool_choice that cannot be satisfied by the provided tools.
     # Otherwise the chat template and guided decoding cannot enforce the request.
@@ -859,10 +944,15 @@ def preprocess_chat_request(
     catalog = request.get("chat_template_tools")
     template_tools = _filter_template_tools(
         request,
-        sglang_tools=convert_tools(catalog) if catalog else sglang_tools,
-        exclude_tools_when_tool_choice_none=exclude_tools_when_tool_choice_none,
+        sglang_tools=convert_tools(catalog) if catalog else request_sglang_tools,
+        # K3's encoder renders tool_choice=none itself, beside the declared tools.
+        exclude_tools_when_tool_choice_none=(
+            exclude_tools_when_tool_choice_none and not kimi_k3_bridge
+        ),
         filter_named_choice=not kimi_k3_bridge,
     )
+    if kimi_k3_bridge and template_tools:
+        _drop_unsent_function_keys(template_tools, catalog or request.get("tools"))
 
     prompt_token_ids = prompt_renderer.render(
         request,
@@ -901,6 +991,11 @@ def preprocess_chat_request(
         structural_tag_scope=structural_tag_scope,
         structural_tag_schema=structural_tag_schema,
         tokenizer=tokenizer,
+        raw_tools=(
+            (request.get("tools") or []) + _system_message_tools(messages)
+            if kimi_k3_bridge
+            else None
+        ),
     )
     # This path also never reads the legacy guided_json / guided_regex /
     # guided_grammar / guided_choice fields at all, so those are dropped silently

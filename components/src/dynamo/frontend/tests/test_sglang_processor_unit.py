@@ -5211,7 +5211,8 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         assert captured["messages"][0]["role"] == "system"
         assert request["messages"] == original_messages
 
-    def test_kimi_k3_does_not_forward_none_without_tools(self, monkeypatch):
+    def test_kimi_k3_forwards_none_without_tools(self, monkeypatch):
+        # The vendor API renders the tool_choice=none instruction even without tools.
         request = {
             "model": "moonshotai/Kimi-K3",
             "messages": [{"role": "user", "content": "Hello"}],
@@ -5222,7 +5223,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
             monkeypatch, request
         )
 
-        assert "tool_choice" not in captured["kwargs"]
+        assert captured["kwargs"]["tool_choice"] == "none"
         assert "tools" not in captured["kwargs"]
 
     def test_kimi_k3_forwards_none_with_tools(self, monkeypatch):

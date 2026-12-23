@@ -398,6 +398,19 @@ pub mod llm {
     pub const DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION: &str =
         "DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION";
 
+    /// Pass prior assistant tool-call `arguments` to the template as sent,
+    /// instead of refusing ones that are not a JSON object string.
+    pub const DYN_ACCEPT_RAW_HISTORY_TOOL_ARGUMENTS: &str =
+        "DYN_ACCEPT_RAW_HISTORY_TOOL_ARGUMENTS";
+
+    /// Read a Chat `thinking` object without `type` as `enabled`
+    /// instead of refusing it.
+    pub const DYN_THINKING_TYPE_DEFAULT_ENABLED: &str = "DYN_THINKING_TYPE_DEFAULT_ENABLED";
+
+    /// Let a Chat `thinking.effort` outrank a top-level `reasoning_effort`
+    /// (Kimi's precedence) instead of the reverse (vLLM's).
+    pub const DYN_THINKING_EFFORT_FIRST: &str = "DYN_THINKING_EFFORT_FIRST";
+
     /// Master switch for the frontend's HTTP admin API surface.
     /// The admin API is **disabled by default**. Truthy values (`1` / `true` / `yes` /
     /// `on`, case-insensitive) start the admin listener (see `DYN_FRONTEND_ADMIN_HOST` /
@@ -1192,6 +1205,9 @@ mod tests {
             llm::DYN_DISABLE_FRONTEND_NVEXT,
             llm::DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS,
             llm::DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION,
+            llm::DYN_ACCEPT_RAW_HISTORY_TOOL_ARGUMENTS,
+            llm::DYN_THINKING_TYPE_DEFAULT_ENABLED,
+            llm::DYN_THINKING_EFFORT_FIRST,
             llm::DYN_ENABLE_FRONTEND_ADMIN_API,
             llm::DYN_FRONTEND_ADMIN_HOST,
             llm::DYN_FRONTEND_ADMIN_PORT,

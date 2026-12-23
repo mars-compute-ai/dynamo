@@ -31,6 +31,13 @@ class ToolSchema:
 
     SET_ANNOTATIONS = frozenset({"description", "title", "default", "examples", "$comment"})
     SET_DROPPED = frozenset({"format", "uniqueItems"})
+    LIST_LOOKAROUNDS = ("(?<=", "(?<!", "(?=", "(?!")
+    SET_SCHEMA_MAPS = frozenset(
+        {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+    )
+    SET_NON_SCHEMA_KEYS = frozenset(
+        {"pattern", "enum", "const", "default", "examples", "required", "description", "title"}
+    )
     LIST_BOUNDS = (
         ("minLength", "maxLength"),
         ("minimum", "maximum"),
@@ -142,6 +149,56 @@ class ToolSchema:
             return False
         json_schema["schema"] = canonical
         return True
+
+    @classmethod
+    def grammar_schema(cls, schema: Any) -> Any:  # noqa: ANN401 -- any parsed JSON
+        """A copy of a schema whose patterns mean what JSON Schema says, for the grammar only.
+
+        JSON Schema's pattern matches anywhere in the string, the grammar's matches the whole
+        string: an unanchored side gets ".*". A lookaround, which the grammar cannot compile,
+        drops the pattern. The schema the prompt shows is not changed.
+
+        Args:
+            schema: a tool's parameters
+
+        Returns:
+            the schema for the grammar
+        """
+        schema = copy.deepcopy(schema)
+        cls._search_patterns(schema)
+        return schema
+
+    @classmethod
+    def _search_patterns(cls, schema: Any) -> None:  # noqa: ANN401 -- any parsed JSON
+        """Rewrite every pattern in a schema node and its subschemas in place."""
+        if isinstance(schema, list):
+            for child in schema:
+                cls._search_patterns(child)
+            return
+        if not isinstance(schema, dict):
+            return
+        pattern = schema.get("pattern")
+        if isinstance(pattern, str):
+            if any(look in pattern for look in cls.LIST_LOOKAROUNDS):
+                del schema["pattern"]
+            else:
+                schema["pattern"] = cls._search_pattern(pattern)
+        for key, child in schema.items():
+            if key in cls.SET_SCHEMA_MAPS and isinstance(child, dict):
+                for subschema in child.values():
+                    cls._search_patterns(subschema)
+            elif key not in cls.SET_NON_SCHEMA_KEYS:
+                cls._search_patterns(child)
+
+    @staticmethod
+    def _search_pattern(pattern: str) -> str:
+        """A full-match regex matching what the search regex pattern matches somewhere."""
+        is_start_anchored = pattern.startswith("^")
+        is_end_anchored = pattern.endswith("$") and not pattern.endswith("\\$")
+        if is_start_anchored and is_end_anchored:
+            return pattern
+        body = pattern[1 if is_start_anchored else 0 : -1 if is_end_anchored else None]
+        return f"{'' if is_start_anchored else '.*'}(?:{body}){'' if is_end_anchored else '.*'}"
 
     @classmethod
     def drop_unreachable_bounds(cls, schema: Any, max_tokens: Any) -> bool:  # noqa: ANN401

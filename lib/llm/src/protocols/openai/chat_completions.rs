@@ -182,18 +182,44 @@ impl NvCreateChatCompletionRequest {
     /// Runs once at the HTTP boundary, so every render path reads one answer.
     /// Model-specific overrides still apply later in the default preprocessor.
     pub fn normalize_reasoning_template_args(&mut self) -> anyhow::Result<()> {
+        self.normalize_reasoning_template_args_with(*crate::frontend_config::THINKING_EFFORT_FIRST)
+    }
+
+    fn normalize_reasoning_template_args_with(
+        &mut self,
+        thinking_effort_first: bool,
+    ) -> anyhow::Result<()> {
         let thinking_mode = self
             .thinking
             .as_ref()
             .map(openai_thinking_mode)
             .transpose()?
             .flatten();
+        // Anthropic-style `thinking: {"type": ..., "effort": ...}` on Chat:
+        // a string effort counts unless thinking is disabled.
+        let thinking_effort = self.thinking.as_ref().and_then(|thinking| {
+            let thinking = thinking.as_object()?;
+            if thinking.get("type").and_then(|v| v.as_str()) == Some("disabled") {
+                return None;
+            }
+            thinking
+                .get("effort")
+                .filter(|effort| effort.is_string())
+                .cloned()
+        });
+        // Kimi's order puts `thinking.effort` first when so configured.
+        let thinking_effort_first = thinking_effort_first
+            .then(|| thinking_effort.clone())
+            .flatten();
         // vLLM's order: an explicit top-level grade wins, else the nested one.
-        let reasoning_effort = self
-            .inner
-            .reasoning_effort
-            .as_ref()
-            .and_then(|effort| serde_json::to_value(effort).ok())
+        let reasoning_effort = thinking_effort_first
+            .clone()
+            .or_else(|| {
+                self.inner
+                    .reasoning_effort
+                    .as_ref()
+                    .and_then(|effort| serde_json::to_value(effort).ok())
+            })
             .or_else(|| {
                 self.chat_template_args
                     .as_ref()
@@ -202,18 +228,11 @@ impl NvCreateChatCompletionRequest {
                     .filter(|effort| !effort.is_null())
                     .cloned()
             })
-            // Anthropic-style `thinking: {"type": ..., "effort": ...}` on Chat:
-            // a string effort counts unless thinking is disabled.
-            .or_else(|| {
-                let thinking = self.thinking.as_ref()?.as_object()?;
-                if thinking.get("type").and_then(|v| v.as_str()) == Some("disabled") {
-                    return None;
-                }
-                thinking
-                    .get("effort")
-                    .filter(|effort| effort.is_string())
-                    .cloned()
-            });
+            .or(thinking_effort);
+        if thinking_effort_first.is_some() {
+            // The outranked top-level grade must not reach readers that prefer it.
+            self.inner.reasoning_effort = None;
+        }
 
         let has_template_control = self
             .chat_template_args
@@ -296,6 +315,7 @@ fn set_thinking(args: &mut HashMap<String, serde_json::Value>, on: bool) {
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum OpenAiThinkingMode {
     Enabled,
     Disabled,
@@ -303,6 +323,13 @@ enum OpenAiThinkingMode {
 }
 
 fn openai_thinking_mode(value: &serde_json::Value) -> anyhow::Result<Option<OpenAiThinkingMode>> {
+    openai_thinking_mode_with(value, *crate::frontend_config::THINKING_TYPE_DEFAULT_ENABLED)
+}
+
+fn openai_thinking_mode_with(
+    value: &serde_json::Value,
+    type_default_enabled: bool,
+) -> anyhow::Result<Option<OpenAiThinkingMode>> {
     if let Some(enabled) = value.as_bool() {
         return Ok(Some(if enabled {
             OpenAiThinkingMode::Enabled
@@ -317,6 +344,9 @@ fn openai_thinking_mode(value: &serde_json::Value) -> anyhow::Result<Option<Open
         );
     };
     let Some(thinking_type) = thinking_object.get("type").and_then(|v| v.as_str()) else {
+        if type_default_enabled && thinking_object.get("type").is_none_or(|v| v.is_null()) {
+            return Ok(Some(OpenAiThinkingMode::Enabled));
+        }
         anyhow::bail!("`thinking.type` must be `enabled`, `disabled`, or `adaptive`");
     };
     match thinking_type {
@@ -894,6 +924,41 @@ mod tests {
     };
     use dynamo_protocols::types::{ChatCompletionTool, ChatCompletionToolType, FunctionObject};
     use serde_json::json;
+
+    #[test]
+    fn thinking_effort_outranks_reasoning_effort_only_when_configured() {
+        let body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "high",
+            "thinking": {"type": "enabled", "effort": "low"}
+        });
+        for (thinking_effort_first, expected) in [(false, "high"), (true, "low")] {
+            let mut request: NvCreateChatCompletionRequest =
+                serde_json::from_value(body.clone()).unwrap();
+            request
+                .normalize_reasoning_template_args_with(thinking_effort_first)
+                .unwrap();
+            let args = request.chat_template_args.unwrap();
+            assert_eq!(args["reasoning_effort"], json!(expected));
+            assert_eq!(request.inner.reasoning_effort.is_some(), !thinking_effort_first);
+        }
+    }
+
+    #[test]
+    fn thinking_without_type_is_enabled_only_when_configured() {
+        let thinking = json!({"keep": "all"});
+        assert!(openai_thinking_mode_with(&thinking, false).is_err());
+        assert_eq!(
+            openai_thinking_mode_with(&thinking, true).unwrap(),
+            Some(OpenAiThinkingMode::Enabled)
+        );
+        assert!(openai_thinking_mode_with(&json!({"type": "sometimes"}), true).is_err());
+        assert_eq!(
+            openai_thinking_mode_with(&json!({"type": "disabled"}), true).unwrap(),
+            Some(OpenAiThinkingMode::Disabled)
+        );
+    }
 
     #[test]
     fn test_validate_custom_tools_respects_supported_locations() {

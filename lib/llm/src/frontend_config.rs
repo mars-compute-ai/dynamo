@@ -25,6 +25,18 @@ use crate::reasoning_field::ReasoningField;
 pub(crate) static DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION: LazyLock<bool> =
     LazyLock::new(|| env_is_truthy(env_llm::DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION));
 
+/// Process-wide policy: prior assistant tool-call arguments pass as sent.
+pub(crate) static ACCEPT_RAW_HISTORY_TOOL_ARGUMENTS: LazyLock<bool> =
+    LazyLock::new(|| env_is_truthy(env_llm::DYN_ACCEPT_RAW_HISTORY_TOOL_ARGUMENTS));
+
+/// Process-wide policy: a Chat `thinking` object without `type` means `enabled`.
+pub(crate) static THINKING_TYPE_DEFAULT_ENABLED: LazyLock<bool> =
+    LazyLock::new(|| env_is_truthy(env_llm::DYN_THINKING_TYPE_DEFAULT_ENABLED));
+
+/// Process-wide policy: a Chat `thinking.effort` outranks `reasoning_effort`.
+pub(crate) static THINKING_EFFORT_FIRST: LazyLock<bool> =
+    LazyLock::new(|| env_is_truthy(env_llm::DYN_THINKING_EFFORT_FIRST));
+
 /// Metrics naming controls for frontend-owned services.
 ///
 /// Contains the optional metric name prefix resolved from `--metrics-prefix` or

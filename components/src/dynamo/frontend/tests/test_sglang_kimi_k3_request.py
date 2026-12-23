@@ -120,7 +120,8 @@ class FakeContext:
 @pytest.mark.parametrize(
     "map_fields",
     [
-        {"temperature": 0.5},
+        {"temperature": 1.1},
+        {"temperature": -0.1},
         {"top_p": 0.5},
         {"n": 2},
         {"presence_penalty": 1},
@@ -150,6 +151,19 @@ def test_chat_sampling_within_the_vendor_rule_passes(map_fields):
     KimiK3Request().adapt(chat(**map_fields))
 
 
+def test_thinking_temperature_in_range_passes_and_samples_at_one():
+    request = chat(temperature=0.6)
+    KimiK3Request().adapt(request)
+    assert request["temperature"] == 1.0
+
+
+def test_mc08_sampling_mode_holds_thinking_temperature_at_one(monkeypatch):
+    monkeypatch.setenv(KimiK3Request.SAMPLING_MODE_ENV, KimiK3Request.SAMPLING_MODE_MC08)
+    with pytest.raises(InvalidArgument, match="'temperature' is fixed to 1.0"):
+        KimiK3Request().adapt(chat(temperature=0.5))
+    KimiK3Request().adapt(chat(temperature=1.0))
+
+
 def test_messages_sampling_is_not_held_to_the_chat_rule():
     KimiK3Request().adapt(
         chat(temperature=0.5),
@@ -173,9 +187,9 @@ def test_processor_refuses_before_preprocessing(tokenizer):
     processor.kimi_k3_request = KimiK3Request()
 
     async def first_item() -> None:
-        await processor.generator(chat(temperature=0.5), context=None).__anext__()
+        await processor.generator(chat(temperature=1.5), context=None).__anext__()
 
-    with pytest.raises(InvalidArgument, match="'temperature' is fixed to 1.0"):
+    with pytest.raises(InvalidArgument, match="'temperature' must be in"):
         asyncio.run(first_item())
 
 
@@ -882,3 +896,153 @@ def test_non_streamed_answer_keeps_its_chunks(tokenizer):
     assert list_chunks[0]["choices"][0]["delta"].get("role") == "assistant"
     assert list_chunks[0]["choices"][0]["delta"].get("content")
     assert "usage" in list_chunks[-1]
+
+
+def _tool(name: str) -> dict:
+    """A function tool with one string parameter."""
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+        },
+    }
+
+
+def test_system_message_tools_satisfy_required_and_reach_the_grammar(tokenizer):
+    request = chat(
+        messages=[
+            {"role": "system", "content": "", "tools": [_tool("get_weather")]},
+            {"role": "user", "content": "weather in Paris?"},
+        ],
+        tools=[_tool("get_stock_price")],
+        tool_choice="required",
+    )
+    without_tools = copy.deepcopy(request)
+    without_tools.pop("tools")
+    KimiK3Request().adapt(request)
+    result = preprocess_chat_request(
+        request,
+        tokenizer=tokenizer,
+        tool_call_parser_name=PARSER_NAME,
+        reasoning_parser_name=PARSER_NAME,
+        prompt_renderer=build_prompt_renderer(
+            tokenizer,
+            tool_call_parser_name=PARSER_NAME,
+            reasoning_parser_name=PARSER_NAME,
+        ),
+    )
+    assert "get_weather" in str(result.guided_decoding)
+    assert "get_stock_price" in str(result.guided_decoding)
+    prompt = tokenizer.decode(result.prompt_token_ids)
+    assert prompt.count("get_weather") == 1
+    prompt_ids(tokenizer, without_tools)
+
+
+def _prompt_text(tokenizer, request: dict) -> str:
+    """The rendered prompt of a request after the vendor API is applied to it."""
+    return tokenizer.decode(prompt_ids(tokenizer, request))
+
+
+def _weather_history(arguments: str) -> list[dict]:
+    """A turn whose assistant called get_weather with the given arguments string."""
+    return [
+        {"role": "user", "content": "weather?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_w",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": arguments},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_w", "content": "sunny"},
+        {"role": "user", "content": "go on"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "arguments, fragment",
+    [
+        ('{"precision":1e2,"threshold":1.50}', "1e2"),
+        ('{"options": { "unit" : "c" }}', '{ "unit" : "c" }'),
+        ("123", "123"),
+        ('{"location":"x"', '{"location":"x"'),
+    ],
+)
+def test_history_tool_call_arguments_render_as_sent(tokenizer, arguments, fragment):
+    request = chat(messages=_weather_history(arguments), tools=[_tool("get_weather")])
+    assert fragment in _prompt_text(tokenizer, request)
+
+
+def test_tool_declarations_carry_only_what_was_sent(tokenizer):
+    sent = _tool("get_weather")
+    strict = copy.deepcopy(sent)
+    strict["function"]["name"] = "get_time"
+    strict["function"]["strict"] = True
+    prompt = _prompt_text(tokenizer, chat(tools=[sent, strict]))
+    assert '"description":null' not in prompt
+    assert prompt.count('"strict"') == 1
+
+
+def test_tool_choice_none_keeps_tools_and_its_instruction(tokenizer):
+    prompt = _prompt_text(tokenizer, chat(tools=[_tool("get_weather")], tool_choice="none"))
+    assert "get_weather" in prompt
+    assert "tool_choice=none" in prompt
+    assert "tool_choice=none" in _prompt_text(tokenizer, chat(tool_choice="none"))
+
+
+def test_required_with_only_system_message_tools_uses_the_tool_envelope(tokenizer):
+    request = chat(
+        messages=[
+            {"role": "system", "content": "", "tools": [_tool("get_weather")]},
+            {"role": "user", "content": "weather in Paris?"},
+        ],
+        tool_choice="required",
+    )
+    with_request_tools = copy.deepcopy(request)
+    with_request_tools["messages"][0].pop("tools")
+    with_request_tools["messages"][0]["content"] = "You are helpful."
+    with_request_tools["tools"] = [_tool("get_weather")]
+    list_results = []
+    for each in (request, with_request_tools):
+        KimiK3Request().adapt(each)
+        list_results.append(
+            preprocess_chat_request(
+                each,
+                tokenizer=tokenizer,
+                tool_call_parser_name=PARSER_NAME,
+                reasoning_parser_name=PARSER_NAME,
+                structural_tag_mode="on",
+                prompt_renderer=build_prompt_renderer(
+                    tokenizer,
+                    tool_call_parser_name=PARSER_NAME,
+                    reasoning_parser_name=PARSER_NAME,
+                ),
+            )
+        )
+    dynamic, declared = list_results
+    assert dynamic.guided_decoding is not None
+    assert set(dynamic.guided_decoding) == set(declared.guided_decoding)
+    assert "get_weather" in str(dynamic.guided_decoding)
+
+
+def test_stream_parsers_know_system_message_tools(tokenizer):
+    processor = SglangProcessor.__new__(SglangProcessor)
+    processor.prompt_renderer = build_prompt_renderer(
+        tokenizer,
+        tool_call_parser_name=PARSER_NAME,
+        reasoning_parser_name=PARSER_NAME,
+    )
+    request = chat(
+        messages=[
+            {"role": "system", "content": "", "tools": [_tool("get_weather")]},
+            {"role": "user", "content": "weather in Paris?"},
+        ],
+        tools=[_tool("get_stock_price")],
+    )
+    list_names = [tool.function.name for tool in processor._callable_tools(request)]
+    assert list_names == ["get_stock_price", "get_weather"]

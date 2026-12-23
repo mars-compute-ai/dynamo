@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import re
 import secrets
 from typing import Any
@@ -61,6 +62,10 @@ class KimiK3Request:
     MAX_TOKENS_DEFAULT = 131072
     LIST_CAP_KEYS = ("max_completion_tokens", "max_tokens")
     THINKING_OFF_TEMPERATURE_DEFAULT = 0.6
+    # kvv (default): with thinking on, any temperature in [0, 1] passes and sampling uses 1.0;
+    # mc08: with thinking on, temperature must be 1.0 (the old front's K3_SAMPLING_MODE)
+    SAMPLING_MODE_ENV = "K3_SAMPLING_MODE"
+    SAMPLING_MODE_MC08 = "mc08"
 
     def adapt(
         self,
@@ -268,9 +273,9 @@ class KimiK3Request:
     def check_chat_sampling(cls, request: dict[str, Any]) -> None:
         """Refuse Chat sampling the vendor fixes (A3, MC-08).
 
-        With thinking on, temperature is 1.0, top_p 0.95, n 1 and both penalties 0. With thinking
-        off, temperature is in [0, 1] and the others as above. An omitted value, or one equal to
-        the fixed value, passes.
+        top_p is 0.95, n 1 and both penalties 0. Temperature is in [0, 1]; with thinking on it
+        samples at 1.0, or with K3_SAMPLING_MODE=mc08 it must be 1.0. An omitted value, or one
+        equal to the fixed value, passes.
 
         Args:
             request: the chat request
@@ -281,6 +286,9 @@ class KimiK3Request:
         is_off = cls.is_thinking_off(request)
         map_fixed = cls.MAP_THINKING_OFF_FIXED if is_off else cls.MAP_THINKING_FIXED
         mode = "with thinking off" if is_off else "with thinking on"
+        is_temperature_ranged = is_off or not cls.is_sampling_mode_mc08()
+        if is_temperature_ranged:
+            map_fixed = {key: value for key, value in map_fixed.items() if key != "temperature"}
         for key, fixed in map_fixed.items():
             value = request.get(key)
             if value is None:
@@ -297,19 +305,24 @@ class KimiK3Request:
                     f"'{key}' is fixed to {fixed} {mode} for this model, got {value!r}."
                 )
         temperature = request.get("temperature")
-        if (
-            is_off
-            and temperature is not None
-            and not (
-                cls._is_number(temperature)
-                and cls.THINKING_OFF_TEMPERATURE_MIN
-                <= temperature
-                <= cls.THINKING_OFF_TEMPERATURE_MAX
-            )
+        if temperature is None or not is_temperature_ranged:
+            return
+        if not (
+            cls._is_number(temperature)
+            and cls.THINKING_OFF_TEMPERATURE_MIN <= temperature <= cls.THINKING_OFF_TEMPERATURE_MAX
         ):
-            raise InvalidArgument(
-                f"'temperature' must be in [0, 1] with thinking off, got {temperature!r}."
-            )
+            raise InvalidArgument(f"'temperature' must be in [0, 1] {mode}, got {temperature!r}.")
+        if not is_off:
+            request["temperature"] = cls.MAP_THINKING_FIXED["temperature"]
+
+    @classmethod
+    def is_sampling_mode_mc08(cls) -> bool:
+        """Whether K3_SAMPLING_MODE asks for the strict MC-08 rule (thinking temperature 1.0).
+
+        Returns:
+            True when K3_SAMPLING_MODE is mc08
+        """
+        return os.environ.get(cls.SAMPLING_MODE_ENV, "").strip().lower() == cls.SAMPLING_MODE_MC08
 
     @classmethod
     def fill_sampling_defaults(cls, request: dict[str, Any]) -> None:
