@@ -124,6 +124,12 @@ pub const DYNAMO_REQUEST_ID_HEADER: &str = "x-dynamo-request-id";
 pub const ANNOTATION_REQUEST_ID: &str = "request_id";
 
 const VALIDATION_PREFIX: &str = "Validation: ";
+/// The `top_p` a Responses `top_p: 0` (greedy) is forwarded as.
+const GREEDY_TOP_P: f32 = 1e-9;
+/// Answer to a Responses request that needs stored state (R15).
+const STATELESS_RESPONSES_MESSAGE: &str = "Stateful Responses are not offered by this service \
+     (previous_response_id, conversation, retrieving or deleting stored responses). Send the full \
+     conversation in 'input'; store=true is accepted but nothing is stored.";
 const BATCH_FILE_STORAGE_NOT_IMPLEMENTED: &str = "Batch file storage is not implemented yet.";
 const BATCH_JOB_STATE_NOT_IMPLEMENTED: &str =
     "Batch job lifecycle persistence is not implemented yet.";
@@ -4987,6 +4993,11 @@ async fn handler_responses(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateResponse = parse_json_request("responses", &body)?;
+    // `top_p: 0` asks for greedy sampling, which samplers take as the
+    // smallest positive nucleus (R15).
+    if request.inner.top_p == Some(0.0) {
+        request.inner.top_p = Some(GREEDY_TOP_P);
+    }
 
     // return a 503 if the service or model is not ready.
     // Resolve the templated model first so empty/missing `model` fields
@@ -5547,9 +5558,13 @@ pub fn validate_response_unsupported_fields(
             VALIDATION_PREFIX.to_string() + "`background: true` is not supported.",
         ));
     }
-    if inner.previous_response_id.is_some() {
-        return Some(ErrorMessage::not_implemented_error(
-            VALIDATION_PREFIX.to_string() + "`previous_response_id` is not supported.",
+    if inner.previous_response_id.is_some() || inner.conversation.is_some() {
+        return Some(ErrorMessage::from_http_error(
+            ErrorClass::InvalidRequest,
+            HttpError {
+                code: StatusCode::BAD_REQUEST.as_u16(),
+                message: STATELESS_RESPONSES_MESSAGE.to_string(),
+            },
         ));
     }
     if inner.prompt.is_some() {
@@ -9799,6 +9814,21 @@ mod tests {
             let result = validate_response_unsupported_fields(&req);
             assert!(result.is_some(), "Expected rejection for `{field}`");
         }
+    }
+
+    #[tokio::test]
+    async fn stateful_responses_are_refused_with_400() {
+        let mut req = make_base_request();
+        req.inner.previous_response_id = Some("resp_1".into());
+        let response = validate_response_unsupported_fields(&req)
+            .expect("previous_response_id refused")
+            .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("error body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json error body");
+        assert_eq!(body["message"], STATELESS_RESPONSES_MESSAGE);
     }
 
     /// Pass-through metadata fields (`prompt_cache_key`,
