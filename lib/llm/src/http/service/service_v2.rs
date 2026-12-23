@@ -24,6 +24,7 @@ use super::error_envelope::{ApiSurface, ErrorEnvelope};
 use super::frontend_extension::{
     FrontendExtensionContext, FrontendRouteExtension, FrontendRouteSet,
 };
+use super::gateway_auth::GatewayAuth;
 use super::metrics;
 use super::metrics::{
     register_frontend_metrics_start_time_metric, register_lora_allocation_metrics,
@@ -1919,6 +1920,22 @@ impl HttpServiceConfigBuilder {
             Some(envelope) => router.layer(axum::middleware::from_fn_with_state(
                 Arc::new(envelope),
                 ErrorEnvelope::middleware,
+            )),
+            None => router,
+        };
+
+        let list_probe_paths = [
+            (HTTP_SVC_HEALTH_PATH_ENV, "/health"),
+            (HTTP_SVC_LIVE_PATH_ENV, "/live"),
+            (HTTP_SVC_METRICS_PATH_ENV, "/metrics"),
+        ]
+        .into_iter()
+        .map(|(env, default)| var(env).unwrap_or_else(|_| default.to_string()))
+        .collect();
+        let router = match GatewayAuth::from_env(api_surface, list_probe_paths) {
+            Some(auth) => router.layer(axum::middleware::from_fn_with_state(
+                Arc::new(auth),
+                GatewayAuth::middleware,
             )),
             None => router,
         };
