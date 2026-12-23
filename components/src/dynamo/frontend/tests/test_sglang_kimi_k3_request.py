@@ -570,6 +570,18 @@ def test_usage_headers_are_set_before_the_first_chunk(tokenizer):
     }
 
 
+def test_usage_headers_are_set_before_the_engine_answers(tokenizer):
+    context = FakeContext({})
+    request = chat(stream=True)
+    list_chunks, _ = serve(tokenizer, request, "", context=context)
+    assert not list_chunks
+    num_prompt = len(prompt_ids(tokenizer, chat()))
+    assert context.map_headers == {
+        "x-msh-usage-prompt-tokens": str(num_prompt - 3),
+        "x-msh-usage-cached-tokens": "0",
+    }
+
+
 def test_stop_strings_match_the_answer_only(tokenizer):
     list_chunks, routed_engine = serve(
         tokenizer,

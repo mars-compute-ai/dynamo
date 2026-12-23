@@ -1055,6 +1055,9 @@ class SglangProcessor:
                 yield item
             return
         kimi_k3_usage = KimiK3Usage(tokens)
+        # The prompt is known now: a stream committed before the first engine response, as by
+        # a pre-commit peek that times out, still states it; that response adds cached tokens.
+        kimi_k3_usage.set_headers(context, {})
         if not KimiK3StreamFrames.applies(request, KimiK3Request.protocol_of(context)):
             async for item in self._generate_chunks(
                 request_id,
