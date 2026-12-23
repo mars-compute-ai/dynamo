@@ -4997,6 +4997,10 @@ async fn handler_responses(
             captured,
         );
     }
+    let response_headers = ResponseHeaders::default();
+    if !streaming || state.streaming_backend_error_check() != BackendErrorCheck::Skip {
+        request.insert(RESPONSE_HEADERS_CONTEXT_KEY, response_headers.clone());
+    }
     let context = request.context();
 
     // create the connection handles
@@ -5021,7 +5025,7 @@ async fn handler_responses(
     // without need to be cancelled.
     connection_handle.disarm();
 
-    response
+    with_response_headers(response, response_headers.take())
 }
 
 /// Serve Responses requests through Chat Completions, retaining request metadata

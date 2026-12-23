@@ -39,6 +39,7 @@ use super::{
         CancellationLabels, Endpoint, ErrorType, InflightGuard,
         process_chat_response_and_observe_metrics as process_response_and_observe_metrics,
     },
+    response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders},
     service_v2::{self, BackendErrorCheck},
 };
 use crate::engines::ValidateRequest;
@@ -534,6 +535,10 @@ async fn handler_anthropic_messages(
         request.insert(SESSION_AFFINITY_CONTEXT_KEY, session_affinity);
     }
     super::openai::attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
+    let response_headers = ResponseHeaders::default();
+    if !streaming || state.streaming_backend_error_check() != BackendErrorCheck::Skip {
+        request.insert(RESPONSE_HEADERS_CONTEXT_KEY, response_headers.clone());
+    }
     let context = request.context();
 
     // Create connection handles
@@ -564,7 +569,9 @@ async fn handler_anthropic_messages(
     })?;
 
     connection_handle.disarm();
-    response
+    let mut response = response.unwrap_or_else(|response| response);
+    response_headers.apply_to(&mut response);
+    Ok(response)
 }
 
 /// Core logic for the Anthropic Messages endpoint.

@@ -71,6 +71,13 @@ impl ResponseHeaders {
     pub fn take(&self) -> HeaderMap {
         self.0.lock().take().unwrap_or_default()
     }
+
+    /// Take the headers set so far and add them to `response`.
+    pub fn apply_to(&self, response: &mut axum::response::Response) {
+        for (name, value) in &self.take() {
+            response.headers_mut().append(name, value.clone());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -94,5 +101,17 @@ mod tests {
         // The response is committed: the header is not applied, and says so.
         assert_eq!(headers.set("x-late", "v"), Ok(false));
         assert!(headers.take().is_empty());
+    }
+
+    #[test]
+    fn apply_to_adds_the_headers_once() {
+        let headers = ResponseHeaders::default();
+        assert_eq!(headers.set("x-msh-usage-prompt-tokens", "21"), Ok(true));
+        let mut response = axum::response::Response::new(axum::body::Body::empty());
+        headers.apply_to(&mut response);
+        assert_eq!(response.headers()["x-msh-usage-prompt-tokens"], "21");
+        let mut later = axum::response::Response::new(axum::body::Body::empty());
+        headers.apply_to(&mut later);
+        assert!(later.headers().is_empty());
     }
 }
