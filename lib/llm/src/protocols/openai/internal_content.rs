@@ -9,7 +9,9 @@
 //! option travels in the request context and is written back into the chat
 //! processor's request, and each choice's `internal_content` travels in the
 //! chunk's `nvext` under [`InternalContent::FIELD`], keyed by choice index,
-//! until the SSE frame is written.
+//! until the SSE frame is written. A choice's `usage`, which a chat processor
+//! puts on a Kimi-K3 end frame, travels the same way under
+//! [`InternalContent::NVEXT_USAGE`].
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -43,6 +45,17 @@ impl InternalContent {
     pub const STREAM_OPTION: &str = "include_internal_content";
     /// Request-context key marking a request that asks for it.
     pub const CONTEXT_KEY: &str = "include_internal_content";
+    /// Member of a stream choice, carrying the choice's usage on its end frame
+    /// (the Kimi-K3 stream specification's `choices[0].usage`).
+    pub const FIELD_USAGE: &str = "usage";
+    /// The `nvext` key carrying [`Self::FIELD_USAGE`].
+    pub const NVEXT_USAGE: &str = "choice_usage";
+    /// The choice members the typed stream choice has no place for, each with
+    /// the `nvext` key that carries it.
+    pub const LIST_CARRIED: &[(&str, &str)] = &[
+        (Self::FIELD, Self::FIELD),
+        (Self::FIELD_USAGE, Self::NVEXT_USAGE),
+    ];
 
     /// Whether a raw Chat request body asks for internal content: a streamed
     /// request whose `stream_options.include_internal_content` is `true`.
@@ -56,23 +69,31 @@ impl InternalContent {
         })
     }
 
-    /// Move each choice's `internal_content` of a chunk into its `nvext`,
-    /// keyed by the choice's index, so the typed chunk keeps it.
+    /// Move each carried member of a chunk's choices (see [`Self::LIST_CARRIED`])
+    /// into its `nvext`, keyed by the choice's index, so the typed chunk keeps it.
     pub fn stash(chunk: &mut Map<String, Value>) {
-        let mut map_by_index = Map::new();
+        let mut map_stashed = Map::new();
         if let Some(Value::Array(list_choices)) = chunk.get_mut("choices") {
             for choice in list_choices.iter_mut().filter_map(Value::as_object_mut) {
-                let Some(internal) = choice.remove(Self::FIELD) else {
-                    continue;
-                };
                 let index = choice
                     .get("index")
                     .and_then(Value::as_u64)
-                    .unwrap_or_default();
-                map_by_index.insert(index.to_string(), internal);
+                    .unwrap_or_default()
+                    .to_string();
+                for (member, key) in Self::LIST_CARRIED {
+                    let Some(value) = choice.remove(*member) else {
+                        continue;
+                    };
+                    if let Value::Object(map_by_index) = map_stashed
+                        .entry(*key)
+                        .or_insert_with(|| Value::Object(Map::new()))
+                    {
+                        map_by_index.insert(index.clone(), value);
+                    }
+                }
             }
         }
-        if map_by_index.is_empty() {
+        if map_stashed.is_empty() {
             return;
         }
         let nvext = chunk
@@ -82,28 +103,35 @@ impl InternalContent {
             *nvext = Value::Object(Map::new());
         }
         if let Value::Object(nvext) = nvext {
-            nvext.insert(Self::FIELD.to_string(), Value::Object(map_by_index));
+            nvext.extend(map_stashed);
         }
     }
 
-    /// Take the stashed internal content out of a typed chunk, dropping its
-    /// `nvext` when nothing else is in it.
+    /// Take the stashed members out of a typed chunk, dropping its `nvext`
+    /// when nothing else is in it.
+    ///
+    /// # Returns
+    ///
+    /// Per carried choice member, its values keyed by choice index; `None`
+    /// when the chunk stashed none.
     pub fn take(response: &mut NvCreateChatCompletionStreamResponse) -> Option<Map<String, Value>> {
         let Some(Value::Object(nvext)) = response.nvext.as_mut() else {
             return None;
         };
-        let stashed = nvext.remove(Self::FIELD);
+        let mut map_taken = Map::new();
+        for (member, key) in Self::LIST_CARRIED {
+            if let Some(Value::Object(map_by_index)) = nvext.remove(*key) {
+                map_taken.insert(member.to_string(), Value::Object(map_by_index));
+            }
+        }
         if nvext.is_empty() {
             response.nvext = None;
         }
-        match stashed {
-            Some(Value::Object(map_by_index)) => Some(map_by_index),
-            _ => None,
-        }
+        (!map_taken.is_empty()).then_some(map_taken)
     }
 
-    /// Put taken internal content back on the choices of a serialized chunk.
-    pub fn restore(chunk: &mut Value, mut map_by_index: Map<String, Value>) {
+    /// Put taken members back on the choices of a serialized chunk.
+    pub fn restore(chunk: &mut Value, mut map_taken: Map<String, Value>) {
         let Some(Value::Array(list_choices)) = chunk.get_mut("choices") else {
             return;
         };
@@ -111,9 +139,15 @@ impl InternalContent {
             let index = choice
                 .get("index")
                 .and_then(Value::as_u64)
-                .unwrap_or_default();
-            if let Some(internal) = map_by_index.remove(&index.to_string()) {
-                choice.insert(Self::FIELD.to_string(), internal);
+                .unwrap_or_default()
+                .to_string();
+            for (member, map_by_index) in map_taken.iter_mut() {
+                if let Some(value) = map_by_index
+                    .as_object_mut()
+                    .and_then(|map_by_index| map_by_index.remove(&index))
+                {
+                    choice.insert(member.clone(), value);
+                }
             }
         }
     }
@@ -180,6 +214,32 @@ mod tests {
             out["choices"][0][InternalContent::FIELD],
             original["choices"][0][InternalContent::FIELD]
         );
+    }
+
+    #[test]
+    fn choice_usage_survives_the_typed_chunk() {
+        let mut original = chunk();
+        let usage = json!({"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11});
+        original["choices"][0]["usage"] = usage.clone();
+        original["choices"][0]["delta"] = json!({});
+        original["choices"][0]["finish_reason"] = json!("stop");
+        let Value::Object(mut map) = original.clone() else {
+            panic!("chunk is an object");
+        };
+        InternalContent::stash(&mut map);
+        assert!(map["choices"][0].get(InternalContent::FIELD_USAGE).is_none());
+        let mut typed: NvCreateChatCompletionStreamResponse =
+            serde_json::from_value(Value::Object(map)).expect("typed chunk");
+        let taken = InternalContent::take(&mut typed).expect("stashed members");
+        assert!(typed.nvext.is_none());
+        let mut out = serde_json::to_value(&typed).expect("serialized chunk");
+        InternalContent::restore(&mut out, taken);
+        assert_eq!(out["choices"][0][InternalContent::FIELD_USAGE], usage);
+        assert_eq!(
+            out["choices"][0][InternalContent::FIELD],
+            original["choices"][0][InternalContent::FIELD]
+        );
+        assert!(out.get("usage").is_none());
     }
 
     #[test]

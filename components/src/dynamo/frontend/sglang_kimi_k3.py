@@ -1,3 +1,4 @@
+import json
 import math
 import re
 import secrets
@@ -447,6 +448,19 @@ class KimiK3Usage:
     def __init__(self, list_prompt_ids: list[int]) -> None:
         self.num_prompt = len(list_prompt_ids)
         self.num_unbilled = self.unbilled_tokens(list_prompt_ids)
+        self.num_reasoning = 0
+        self._think_gate = KimiK3AnswerGate(list_prompt_ids)
+
+    def add_generated(self, list_token_ids: list[int]) -> None:
+        """Count the generated tokens that are thinking: those up to the think channel's close.
+
+        Args:
+            list_token_ids: the tokens generated next
+        """
+        if self._think_gate.is_open:
+            return
+        split = self._think_gate.find_open(list_token_ids)
+        self.num_reasoning += len(list_token_ids) if split is None else split
 
     @classmethod
     def unbilled_tokens(cls, list_prompt_ids: list[int]) -> int:
@@ -469,7 +483,8 @@ class KimiK3Usage:
     def bill(self, usage: dict[str, Any]) -> dict[str, Any]:
         """A Chat usage object with the prompt as the vendor bills it.
 
-        Cached and cache-written prompt tokens are always stated, 0 when none (2.01).
+        Cached and cache-written prompt tokens are always stated, 0 when none (2.01), and so are
+        the reasoning tokens counted by add_generated (stream spec P0.1).
 
         Args:
             usage: the usage the engine's counts give; it is not changed
@@ -490,6 +505,13 @@ class KimiK3Usage:
         if isinstance(billed.get("prompt_tokens"), int):
             details["cached_tokens"] = min(details["cached_tokens"], billed["prompt_tokens"])
         billed["prompt_tokens_details"] = details
+        completion_details = usage.get("completion_tokens_details")
+        completion_details = (
+            dict(completion_details) if isinstance(completion_details, dict) else {}
+        )
+        if not isinstance(completion_details.get("reasoning_tokens"), int):
+            completion_details["reasoning_tokens"] = self.num_reasoning
+        billed["completion_tokens_details"] = completion_details
         return billed
 
     def set_headers(
@@ -621,3 +643,255 @@ class KimiK3InternalContent:
         self._list_ids = []
         self._list_logprobs = []
         return list_parts
+
+
+class KimiK3StreamFrames:
+    """A streamed Kimi-K3 Chat answer in the vendor's frames (stream spec §5, §7, §8, P0.4).
+
+    Each chunk the processor makes is sent as frames of one kind each: a role-only first frame
+    (`content` "", no logprobs), then increments that carry one of reasoning_content, content or
+    tool_calls, with a `reasoning_content` "" frame between the thinking and what follows it
+    (a tool call's first frame has its id, type, name and empty arguments, which follow
+    in their own frames), then an end frame with an empty delta, the finish_reason and the
+    choice's usage. Top-level usage goes only on a final `choices=[]` frame, sent when the
+    request sets stream_options.include_usage. With internal content asked for, the role frame
+    carries the channel opening and a chunk's tokens are shared among its frames (see
+    _place_internal).
+
+    Attributes:
+        usage: the request's billed usage, for an end frame whose chunk states none
+        include_usage: the client asked for the summary frame
+        is_internal: the client asked for internal content
+    """
+
+    LIST_BASE_KEYS = ("id", "created", "model", "object")
+    LIST_SPLIT_KEYS = ("choices", "usage", "llm_metrics")
+    METRICS_CHUNK_KEY = "chunk_tokens"
+
+    def __init__(self, usage: KimiK3Usage, include_usage: bool, is_internal: bool) -> None:
+        self.usage = usage
+        self.include_usage = include_usage
+        self.is_internal = is_internal
+        self._is_started = False
+        self._is_finished = False
+        self._is_thinking = False
+        self._list_held_ids: list[int] = []
+        self._list_held_logprobs: list[float] = []
+
+    @staticmethod
+    def applies(request: dict[str, Any], protocol: str) -> bool:
+        """Whether a K3 request's answer is sent in these frames.
+
+        Args:
+            request: the chat request
+            protocol: the public protocol it came in on
+
+        Returns:
+            True for a streamed Chat Completions request
+        """
+        return protocol == KimiK3Request.PROTOCOL_CHAT and bool(request.get("stream"))
+
+    @staticmethod
+    def engine_request(request: dict[str, Any]) -> dict[str, Any]:
+        """The request as the processor sees it: its last chunk always states usage, once.
+
+        Args:
+            request: the chat request; it is not changed
+
+        Returns:
+            a shallow copy whose stream options ask for usage at the end only
+        """
+        options = request.get("stream_options")
+        options = dict(options) if isinstance(options, dict) else {}
+        options.update(include_usage=True, continuous_usage_stats=False)
+        return dict(request, stream_options=options)
+
+    def envelopes(self, envelope: dict[str, Any]) -> list[dict[str, Any]]:
+        """The envelopes to send for one envelope the processor yielded.
+
+        Args:
+            envelope: an annotated envelope; one without a single-choice chunk passes as it is
+
+        Returns:
+            the envelopes of its frames, in order
+        """
+        data = envelope.get("data")
+        if not isinstance(data, dict) or len(data.get("choices") or []) != 1:
+            return [envelope]
+        if self._is_finished:
+            return []
+        base = {key: data[key] for key in self.LIST_BASE_KEYS if key in data}
+        list_choices = self.choices(data["choices"][0], data.get("usage"), data.get("llm_metrics"))
+        list_frames = [dict(base, choices=[choice]) for choice in list_choices]
+        metrics = data.get("llm_metrics")
+        if not list_frames:
+            if metrics is None:
+                return []
+            return [
+                {
+                    "_dynamo_annotated": True,
+                    "event": "llm_metrics",
+                    "comment": [json.dumps(metrics)],
+                }
+            ]
+        if metrics is not None:
+            list_frames[0]["llm_metrics"] = metrics
+            for frame in list_frames[1:]:
+                frame["llm_metrics"] = dict(metrics, **{self.METRICS_CHUNK_KEY: 0})
+        list_frames[-1].update(
+            (key, value) for key, value in data.items() if key not in self.LIST_SPLIT_KEYS
+        )
+        if self._is_finished and self.include_usage:
+            summary = dict(base, choices=[], usage=list_choices[-1]["usage"])
+            if metrics is not None:
+                summary["llm_metrics"] = dict(metrics, **{self.METRICS_CHUNK_KEY: 0})
+            list_frames.append(summary)
+        return [dict(envelope, data=frame) for frame in list_frames]
+
+    def choices(
+        self,
+        choice: dict[str, Any],
+        usage: dict[str, Any] | None,
+        metrics: dict[str, Any] | None,
+    ) -> list[dict[str, Any]]:
+        """The frames' choices for one choice the processor made.
+
+        Args:
+            choice: the choice; it is not changed
+            usage: the chunk's billed usage, if it states one
+            metrics: the chunk's llm_metrics, for the token counts when usage is missing
+
+        Returns:
+            the choices of the frames to send, in order
+        """
+        index = choice.get("index", 0)
+        list_out: list[dict[str, Any]] = []
+        if not self._is_started:
+            self._is_started = True
+            list_out.append(self._frame(index, {"role": "assistant", "content": ""}))
+        num_role = len(list_out)
+        delta = choice.get("delta") or {}
+        logprobs = choice.get("logprobs")
+        if isinstance(delta.get("reasoning_content"), str):
+            list_out.append(self._frame(index, {"reasoning_content": delta["reasoning_content"]}))
+            self._is_thinking = bool(delta["reasoning_content"])
+        if self._is_thinking and (delta.get("content") or delta.get("tool_calls")):
+            list_out.append(self._frame(index, {"reasoning_content": ""}))
+            self._is_thinking = False
+        if delta.get("content"):
+            list_out.append(self._frame(index, {"content": delta["content"]}))
+        for tool_call in delta.get("tool_calls") or []:
+            list_out.extend(self._tool_call_frames(index, tool_call))
+        finish_reason = choice.get("finish_reason")
+        if logprobs and len(list_out) == num_role and finish_reason is None:
+            list_out.append(self._frame(index, {"content": ""}))
+        if logprobs:
+            target = list_out[num_role] if len(list_out) > num_role else None
+            if target is not None:
+                target["logprobs"] = logprobs
+        if finish_reason is not None:
+            end = self._frame(index, {}, finish_reason=finish_reason)
+            if logprobs and len(list_out) == num_role:
+                end["logprobs"] = logprobs
+            end["usage"] = usage if isinstance(usage, dict) else self._usage_of(metrics)
+            list_out.append(end)
+            self._is_finished = True
+        if self.is_internal:
+            self._place_internal(list_out, num_role, choice.get("internal_content") or [])
+        return list_out
+
+    def _place_internal(
+        self,
+        list_out: list[dict[str, Any]],
+        num_role: int,
+        list_parts: list[dict[str, Any]],
+    ) -> None:
+        """Share a chunk's internal content among its frames, each part with at least one token.
+
+        The role frame takes the channel opening; of the rest, each frame after the first takes
+        one token from the end, in order, and the first takes the others. A frame left with no
+        token carries no internal_content (stream spec P0.5: token_ids is never empty). Tokens of
+        a chunk that makes no frame wait for the next one.
+        """
+        list_ids = self._list_held_ids + [
+            token_id for part in list_parts for token_id in part.get("token_ids") or []
+        ]
+        list_logprobs = self._list_held_logprobs + [
+            logprob for part in list_parts for logprob in part.get("logprobs") or []
+        ]
+        self._list_held_ids, self._list_held_logprobs = [], []
+        num_stub = len(KimiK3Usage.LIST_THINK_STUB)
+        if num_role and tuple(list_ids[:num_stub]) in KimiK3Usage.LIST_STUBS:
+            list_out[0]["internal_content"] = [
+                {"token_ids": list_ids[:num_stub], "logprobs": list_logprobs[:num_stub]}
+            ]
+            list_ids, list_logprobs = list_ids[num_stub:], list_logprobs[num_stub:]
+        list_rest = list_out[num_role:]
+        if not list_ids:
+            return
+        if not list_rest:
+            if not list_out:
+                self._list_held_ids, self._list_held_logprobs = list_ids, list_logprobs
+                return
+            list_parts_role = list_out[0].setdefault(
+                "internal_content",
+                [{"token_ids": [], "logprobs": []}],
+            )
+            list_parts_role[0]["token_ids"] = list_parts_role[0]["token_ids"] + list_ids
+            list_parts_role[0]["logprobs"] = list_parts_role[0]["logprobs"] + list_logprobs
+            return
+        num_tail = min(len(list_rest) - 1, len(list_ids) - 1)
+        num_head = len(list_ids) - num_tail
+        list_rest[0]["internal_content"] = [
+            {"token_ids": list_ids[:num_head], "logprobs": list_logprobs[:num_head]}
+        ]
+        for offset in range(num_tail):
+            position = num_head + offset
+            list_rest[1 + offset]["internal_content"] = [
+                {
+                    "token_ids": list_ids[position : position + 1],
+                    "logprobs": list_logprobs[position : position + 1],
+                }
+            ]
+
+    @staticmethod
+    def _frame(
+        index: int,
+        delta: dict[str, Any],
+        finish_reason: str | None = None,
+    ) -> dict[str, Any]:
+        return {"index": index, "delta": delta, "finish_reason": finish_reason, "logprobs": None}
+
+    def _tool_call_frames(self, index: int, tool_call: dict[str, Any]) -> list[dict[str, Any]]:
+        """A tool call delta as a header frame (empty arguments) and an arguments frame."""
+        function = tool_call.get("function") or {}
+        arguments = function.get("arguments") or ""
+        list_frames = []
+        if tool_call.get("id") or function.get("name"):
+            header = {
+                "index": tool_call.get("index", 0),
+                "id": tool_call.get("id"),
+                "type": tool_call.get("type") or "function",
+                "function": {"name": function.get("name"), "arguments": ""},
+            }
+            list_frames.append(self._frame(index, {"tool_calls": [header]}))
+        if arguments:
+            piece = {"index": tool_call.get("index", 0), "function": {"arguments": arguments}}
+            list_frames.append(self._frame(index, {"tool_calls": [piece]}))
+        return list_frames
+
+    def _usage_of(self, metrics: dict[str, Any] | None) -> dict[str, Any]:
+        """Billed usage from a chunk's llm_metrics, for an end frame whose chunk states none."""
+        metrics = metrics or {}
+        prompt_tokens = metrics.get("input_tokens", self.usage.num_prompt)
+        completion_tokens = metrics.get("output_tokens", 0)
+        return self.usage.bill(
+            {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+                "prompt_tokens_details": {
+                    "cached_tokens": metrics.get("cached_tokens", 0),
+                },
+            }
+        )

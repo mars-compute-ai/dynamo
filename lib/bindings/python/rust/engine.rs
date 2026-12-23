@@ -319,9 +319,10 @@ impl PythonInternalContent {
         options.set_item(InternalContent::STREAM_OPTION, true)
     }
 
-    /// Move each choice's `internal_content` of a chunk the chat processor
-    /// yielded into the chunk's `nvext`, keyed by choice index, so the typed
-    /// chunk keeps it; see [`InternalContent::stash`].
+    /// Move each carried member (`internal_content`, `usage`) of the choices
+    /// of a chunk the chat processor yielded into the chunk's `nvext`, keyed
+    /// by choice index, so the typed chunk keeps it; see
+    /// [`InternalContent::stash`].
     fn stash(bound: &Bound<'_, PyAny>, is_envelope: bool) -> PyResult<()> {
         let py = bound.py();
         let Ok(dict) = bound.downcast::<PyDict>() else {
@@ -341,22 +342,32 @@ impl PythonInternalContent {
         let Ok(list_choices) = choices.downcast::<PyList>() else {
             return Ok(());
         };
-        let map_by_index = PyDict::new(py);
+        let map_stashed = PyDict::new(py);
         for choice in list_choices.iter() {
             let Ok(choice) = choice.downcast::<PyDict>() else {
                 continue;
             };
-            let Some(internal) = choice.get_item(InternalContent::FIELD)? else {
-                continue;
-            };
-            choice.del_item(InternalContent::FIELD)?;
-            let index = match choice.get_item("index")? {
-                Some(index) => index.str()?.to_string(),
-                None => "0".to_string(),
-            };
-            map_by_index.set_item(index, internal)?;
+            for (member, key) in InternalContent::LIST_CARRIED {
+                let Some(value) = choice.get_item(*member)? else {
+                    continue;
+                };
+                choice.del_item(*member)?;
+                let index = match choice.get_item("index")? {
+                    Some(index) => index.str()?.to_string(),
+                    None => "0".to_string(),
+                };
+                let map_by_index = match map_stashed.get_item(*key)? {
+                    Some(map_by_index) => map_by_index.downcast_into::<PyDict>()?,
+                    None => {
+                        let map_by_index = PyDict::new(py);
+                        map_stashed.set_item(*key, &map_by_index)?;
+                        map_by_index
+                    }
+                };
+                map_by_index.set_item(index, value)?;
+            }
         }
-        if map_by_index.is_empty() {
+        if map_stashed.is_empty() {
             return Ok(());
         }
         let nvext = match chunk.get_item("nvext")? {
@@ -367,7 +378,7 @@ impl PythonInternalContent {
                 nvext
             }
         };
-        nvext.set_item(InternalContent::FIELD, map_by_index)
+        nvext.update(map_stashed.as_mapping())
     }
 }
 
