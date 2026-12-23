@@ -27,6 +27,7 @@ from .sglang_deepseek import (
     render_recipe_prompt,
     resolve_deepseek_spec,
 )
+from .sglang_kimi_k3 import KimiK3Usage
 from .sglang_tool_call_markers import (
     _marker_free_encoder,
     tool_call_marker_strings,
@@ -242,31 +243,13 @@ class KimiK3PromptRenderer:
     SET_IMAGE_PART_TYPES = frozenset({"image_url", "input_image"})
     PART_TYPE_VIDEO = "video_url"
     LIST_ASSISTANT_TEXT_KEYS = ("reasoning_content", "reasoning")
-    LIST_RESPONSE_STUB = ("<|open|>", "response", "<|sep|>")
-    LIST_EMPTY_THINK = ("<|open|>", "think", "<|sep|>", "<|close|>", "think", "<|sep|>")
 
     def __init__(self, tokenizer: Any, *, isolate_tool_call_markers: bool = False):
         self._tokenizer = tokenizer
         self._isolate_tool_call_markers = isolate_tool_call_markers
 
-    def token_ids(self, list_pieces: tuple[str, ...]) -> list[int]:
-        """The ids of XTML pieces: each a special token, or a word that is one token.
-
-        Args:
-            list_pieces: the pieces in order
-
-        Returns:
-            one id per piece
-        """
-        list_ids = []
-        for piece in list_pieces:
-            list_piece_ids = self._tokenizer.encode(piece, add_special_tokens=False)
-            if piece.startswith("<|"):
-                list_piece_ids = [self._tokenizer.convert_tokens_to_ids(piece)]
-            list_ids.extend(list_piece_ids)
-        return list_ids
-
-    def with_empty_think_block(self, list_prompt_ids: list[int]) -> list[int]:
+    @staticmethod
+    def with_empty_think_block(list_prompt_ids: list[int]) -> list[int]:
         """A thinking-off prompt with an empty think block before its response stub (T1).
 
         Opening the response channel with no think channel let the model reason inside the
@@ -279,14 +262,10 @@ class KimiK3PromptRenderer:
         Returns:
             the prompt to generate from
         """
-        list_stub = self.token_ids(self.LIST_RESPONSE_STUB)
+        list_stub = list(KimiK3Usage.LIST_RESPONSE_STUB)
         if list_prompt_ids[-len(list_stub) :] != list_stub:
             return list_prompt_ids
-        return (
-            list_prompt_ids[: -len(list_stub)]
-            + self.token_ids(self.LIST_EMPTY_THINK)
-            + list_stub
-        )
+        return list_prompt_ids[: -len(list_stub)] + list(KimiK3Usage.LIST_THINKING_OFF_TAIL)
 
     @classmethod
     def media_messages(

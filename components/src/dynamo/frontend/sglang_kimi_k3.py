@@ -417,7 +417,9 @@ class KimiK3Usage:
 
     LIST_THINKING_OFF_TAIL = (163587, 39964, 163589, 163588, 39964, 163589, 163587, 12092, 163589)
     NUM_EMPTY_THINK_TOKENS = 6
-    LIST_STUBS = ((163587, 12092, 163589), (163587, 39964, 163589))
+    LIST_RESPONSE_STUB = (163587, 12092, 163589)
+    LIST_THINK_STUB = (163587, 39964, 163589)
+    LIST_STUBS = (LIST_RESPONSE_STUB, LIST_THINK_STUB)
 
     def __init__(self, list_prompt_ids: list[int]) -> None:
         self.num_unbilled = self.unbilled_tokens(list_prompt_ids)
