@@ -138,6 +138,8 @@ def test_chat_sampling_outside_the_vendor_rule_is_refused(map_fields):
     "map_fields",
     [
         {"temperature": 1, "top_p": 0.95, "n": 1, "presence_penalty": 0},
+        # 0.95 as the HTTP layer's 32-bit float hands it over
+        {"top_p": 0.949999988079071},
         {"temperature": 0.3, "chat_template_args": THINKING_OFF_ARGS},
         {"temperature": 0, "reasoning_effort": "none"},
         {},

@@ -1,3 +1,4 @@
+import math
 import re
 import secrets
 from typing import Any
@@ -38,6 +39,8 @@ class KimiK3Request:
         "presence_penalty": 0,
         "frequency_penalty": 0,
     }
+    # The HTTP layer parses sampling values as 32-bit floats (0.95 arrives as 0.949999988...)
+    FIXED_VALUE_REL_TOL = 1e-6
     THINKING_OFF_TEMPERATURE_MIN = 0
     THINKING_OFF_TEMPERATURE_MAX = 1
     TOP_P_DEFAULT = 0.95
@@ -279,7 +282,14 @@ class KimiK3Request:
             value = request.get(key)
             if value is None:
                 continue
-            if not (cls._is_number(value) and float(value) == float(fixed)):
+            if not (
+                cls._is_number(value)
+                and math.isclose(
+                    float(value),
+                    float(fixed),
+                    rel_tol=cls.FIXED_VALUE_REL_TOL,
+                )
+            ):
                 raise InvalidArgument(
                     f"'{key}' is fixed to {fixed} {mode} for this model, got {value!r}."
                 )
