@@ -1,8 +1,11 @@
+import asyncio
 import copy
 import os
 import pytest
+from dynamo.llm.exceptions import InvalidArgument
 from dynamo.frontend.sglang_kimi_k3 import KimiK3Request
 from dynamo.frontend.sglang_prepost import preprocess_chat_request
+from dynamo.frontend.sglang_processor import SglangProcessor
 from dynamo.frontend.sglang_prompt_renderer import build_prompt_renderer
 
 pytestmark = [pytest.mark.unit, pytest.mark.sglang, pytest.mark.gpu_0]
@@ -77,3 +80,73 @@ def test_template_thinking_effort_none_turns_thinking_off(tokenizer):
     text = prompt_text(tokenizer, request)
     assert "thinking_effort" not in text
     assert text.endswith("<|open|>response<|sep|>")
+
+
+THINKING_OFF_ARGS = {"thinking": False, "enable_thinking": False, "thinking_mode": "disabled"}
+
+
+class FakeContext:
+    """A request context carrying only metadata."""
+
+    def __init__(self, map_metadata: dict[str, str]) -> None:
+        self.metadata = map_metadata
+
+
+@pytest.mark.parametrize(
+    "map_fields",
+    [
+        {"temperature": 0.5},
+        {"top_p": 0.5},
+        {"n": 2},
+        {"presence_penalty": 1},
+        {"frequency_penalty": 0.5},
+        {"temperature": 1.5, "chat_template_args": THINKING_OFF_ARGS},
+        {"top_p": 1, "chat_template_args": THINKING_OFF_ARGS},
+        {"temperature": True},
+    ],
+)
+def test_chat_sampling_outside_the_vendor_rule_is_refused(map_fields):
+    with pytest.raises(InvalidArgument):
+        KimiK3Request().adapt(chat(**map_fields))
+
+
+@pytest.mark.parametrize(
+    "map_fields",
+    [
+        {"temperature": 1, "top_p": 0.95, "n": 1, "presence_penalty": 0},
+        {"temperature": 0.3, "chat_template_args": THINKING_OFF_ARGS},
+        {"temperature": 0, "reasoning_effort": "none"},
+        {},
+    ],
+)
+def test_chat_sampling_within_the_vendor_rule_passes(map_fields):
+    KimiK3Request().adapt(chat(**map_fields))
+
+
+def test_messages_sampling_is_not_held_to_the_chat_rule():
+    KimiK3Request().adapt(
+        chat(temperature=0.5),
+        protocol=KimiK3Request.PROTOCOL_MESSAGES,
+    )
+
+
+def test_protocol_comes_from_the_context_metadata():
+    assert KimiK3Request.protocol_of(None) == KimiK3Request.PROTOCOL_CHAT
+    context = FakeContext({KimiK3Request.PROTOCOL_METADATA_KEY: "responses"})
+    assert KimiK3Request.protocol_of(context) == KimiK3Request.PROTOCOL_RESPONSES
+
+
+def test_processor_refuses_before_preprocessing(tokenizer):
+    processor = SglangProcessor.__new__(SglangProcessor)
+    processor.prompt_renderer = build_prompt_renderer(
+        tokenizer,
+        tool_call_parser_name=PARSER_NAME,
+        reasoning_parser_name=PARSER_NAME,
+    )
+    processor.kimi_k3_request = KimiK3Request()
+
+    async def first_item() -> None:
+        await processor.generator(chat(temperature=0.5), context=None).__anext__()
+
+    with pytest.raises(InvalidArgument, match="'temperature' is fixed to 1.0"):
+        asyncio.run(first_item())

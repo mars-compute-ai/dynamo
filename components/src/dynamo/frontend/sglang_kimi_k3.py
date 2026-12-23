@@ -1,4 +1,5 @@
 from typing import Any
+from dynamo.llm.exceptions import InvalidArgument
 
 
 class KimiK3Request:
@@ -16,14 +17,131 @@ class KimiK3Request:
         "xhigh": "max",
     }
     EFFORT_NONE = "none"
+    PROTOCOL_METADATA_KEY = "dynamo.protocol"
+    PROTOCOL_CHAT = "chat"
+    PROTOCOL_MESSAGES = "messages"
+    PROTOCOL_RESPONSES = "responses"
+    MAP_THINKING_FIXED = {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "n": 1,
+        "presence_penalty": 0,
+        "frequency_penalty": 0,
+    }
+    MAP_THINKING_OFF_FIXED = {
+        "top_p": 0.95,
+        "n": 1,
+        "presence_penalty": 0,
+        "frequency_penalty": 0,
+    }
+    THINKING_OFF_TEMPERATURE_MIN = 0
+    THINKING_OFF_TEMPERATURE_MAX = 1
 
-    def adapt(self, request: dict[str, Any]) -> None:
+    def adapt(
+        self,
+        request: dict[str, Any],
+        protocol: str = PROTOCOL_CHAT,
+    ) -> None:
         """Apply the vendor API to a request in place.
 
         Args:
             request: the chat request
+            protocol: the public protocol it came in on, one of the PROTOCOL_* values
+
+        Raises:
+            InvalidArgument: the vendor API refuses the request
         """
         self.alias_effort(request)
+        if protocol == self.PROTOCOL_CHAT:
+            self.check_chat_sampling(request)
+
+    @classmethod
+    def protocol_of(cls, context: Any) -> str:  # noqa: ANN401 -- the runtime's request context
+        """The public protocol a request came in on, as the HTTP layer records it.
+
+        The HTTP layer converts Messages and Responses requests into chat requests and names the
+        original protocol in the request context's metadata; a request without it is Chat.
+
+        Args:
+            context: the request context, or None
+
+        Returns:
+            one of the PROTOCOL_* values
+        """
+        metadata = getattr(context, "metadata", None)
+        if metadata is None:
+            return cls.PROTOCOL_CHAT
+        return metadata.get(cls.PROTOCOL_METADATA_KEY, cls.PROTOCOL_CHAT) or cls.PROTOCOL_CHAT
+
+    @classmethod
+    def is_thinking_off(cls, request: dict[str, Any]) -> bool:
+        """Whether a request turns thinking off, in any spelling the HTTP layer leaves.
+
+        Args:
+            request: the chat request
+
+        Returns:
+            True when thinking is off
+        """
+        if request.get("reasoning_effort") == cls.EFFORT_NONE:
+            return True
+        for key in cls.LIST_TEMPLATE_KWARGS_KEYS:
+            template_kwargs = request.get(key)
+            if not isinstance(template_kwargs, dict):
+                continue
+            if (
+                template_kwargs.get("thinking") is False
+                or template_kwargs.get("enable_thinking") is False
+                or template_kwargs.get("thinking_mode") == "disabled"
+                or template_kwargs.get("reasoning_effort") == cls.EFFORT_NONE
+            ):
+                return True
+        return False
+
+    @classmethod
+    def check_chat_sampling(cls, request: dict[str, Any]) -> None:
+        """Refuse Chat sampling the vendor fixes (A3, MC-08).
+
+        With thinking on, temperature is 1.0, top_p 0.95, n 1 and both penalties 0. With thinking
+        off, temperature is in [0, 1] and the others as above. An omitted value, or one equal to
+        the fixed value, passes.
+
+        Args:
+            request: the chat request
+
+        Raises:
+            InvalidArgument: a sampling parameter breaks the rule
+        """
+        is_off = cls.is_thinking_off(request)
+        map_fixed = cls.MAP_THINKING_OFF_FIXED if is_off else cls.MAP_THINKING_FIXED
+        mode = "with thinking off" if is_off else "with thinking on"
+        for key, fixed in map_fixed.items():
+            value = request.get(key)
+            if value is None:
+                continue
+            if not (cls._is_number(value) and float(value) == float(fixed)):
+                raise InvalidArgument(
+                    f"'{key}' is fixed to {fixed} {mode} for this model, got {value!r}."
+                )
+        temperature = request.get("temperature")
+        if (
+            is_off
+            and temperature is not None
+            and not (
+                cls._is_number(temperature)
+                and cls.THINKING_OFF_TEMPERATURE_MIN
+                <= temperature
+                <= cls.THINKING_OFF_TEMPERATURE_MAX
+            )
+        ):
+            raise InvalidArgument(
+                f"'temperature' must be in [0, 1] with thinking off, got {temperature!r}."
+            )
+
+    @staticmethod
+    def _is_number(value: Any) -> bool:  # noqa: ANN401 -- any parsed JSON
+        """Whether a JSON value is a number."""
+        return isinstance(value, int | float) and not isinstance(value, bool)
 
     @classmethod
     def template_kwargs(cls, request: dict[str, Any]) -> dict[str, Any]:

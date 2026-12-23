@@ -785,7 +785,10 @@ class SglangProcessor:
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Main entry point: preprocess, route, post-process a chat request."""
         if self.is_kimi_k3(request):
-            self.kimi_k3_request.adapt(request)
+            self.kimi_k3_request.adapt(
+                request=request,
+                protocol=KimiK3Request.protocol_of(context),
+            )
         if request.get("responses_native_tools") and not (
             self.exclude_tools_when_tool_choice_none
             and request.get("tool_choice") == "none"
