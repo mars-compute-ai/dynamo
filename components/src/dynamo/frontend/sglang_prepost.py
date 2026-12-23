@@ -267,6 +267,32 @@ def convert_tools(
     return sglang_tools
 
 
+def _with_system_message_tools(
+    sglang_tools: list[SglangTool] | None, messages: list[Any]
+) -> list[SglangTool] | None:
+    """Request tools followed by the tools declared on system messages (MC-11/13).
+
+    Args:
+        sglang_tools: the converted request tools
+        messages: the request messages
+
+    Returns:
+        all callable tools, or the request tools when no system message declares any
+    """
+    list_declared = [
+        tool
+        for message in messages
+        if isinstance(message, dict)
+        and message.get("role") == "system"
+        and isinstance(message.get("tools"), list)
+        for tool in message["tools"]
+        if isinstance(tool, dict)
+    ]
+    if not list_declared:
+        return sglang_tools
+    return (sglang_tools or []) + (convert_tools(list_declared) or [])
+
+
 def _materialize_messages(messages: list[Any]) -> list[dict[str, Any]]:
     """Convert message objects to plain dicts for apply_chat_template.
 
@@ -829,6 +855,11 @@ def preprocess_chat_request(
 
     # Convert tools to SGLang format (done once, shared with parser creation)
     sglang_tools = convert_tools(request.get("tools"))
+    # The prompt carries only request tools in its tool section; K3 renders
+    # tools declared on system messages in place, and the model may call them.
+    request_sglang_tools = sglang_tools
+    if kimi_k3_bridge:
+        sglang_tools = _with_system_message_tools(sglang_tools, messages)
 
     # Reject a forced tool_choice that cannot be satisfied by the provided tools.
     # Otherwise the chat template and guided decoding cannot enforce the request.
@@ -859,7 +890,7 @@ def preprocess_chat_request(
     catalog = request.get("chat_template_tools")
     template_tools = _filter_template_tools(
         request,
-        sglang_tools=convert_tools(catalog) if catalog else sglang_tools,
+        sglang_tools=convert_tools(catalog) if catalog else request_sglang_tools,
         exclude_tools_when_tool_choice_none=exclude_tools_when_tool_choice_none,
         filter_named_choice=not kimi_k3_bridge,
     )

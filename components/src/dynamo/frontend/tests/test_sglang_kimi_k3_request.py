@@ -683,3 +683,43 @@ def test_adapting_leaves_template_arguments_alone_when_none_are_needed():
     assert "chat_template_kwargs" not in request
     assert "chat_template_args" not in request
 
+
+def _tool(name: str) -> dict:
+    """A function tool with one string parameter."""
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+        },
+    }
+
+
+def test_system_message_tools_satisfy_required_and_reach_the_grammar(tokenizer):
+    request = chat(
+        messages=[
+            {"role": "system", "content": "", "tools": [_tool("get_weather")]},
+            {"role": "user", "content": "weather in Paris?"},
+        ],
+        tools=[_tool("get_stock_price")],
+        tool_choice="required",
+    )
+    without_tools = copy.deepcopy(request)
+    without_tools.pop("tools")
+    KimiK3Request().adapt(request)
+    result = preprocess_chat_request(
+        request,
+        tokenizer=tokenizer,
+        tool_call_parser_name=PARSER_NAME,
+        reasoning_parser_name=PARSER_NAME,
+        prompt_renderer=build_prompt_renderer(
+            tokenizer,
+            tool_call_parser_name=PARSER_NAME,
+            reasoning_parser_name=PARSER_NAME,
+        ),
+    )
+    assert "get_weather" in str(result.guided_decoding)
+    assert "get_stock_price" in str(result.guided_decoding)
+    prompt = tokenizer.decode(result.prompt_token_ids)
+    assert prompt.count("get_weather") == 1
+    prompt_ids(tokenizer, without_tools)
