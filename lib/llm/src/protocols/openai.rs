@@ -15,6 +15,7 @@ use crate::protocols::openai::common_ext::CommonExtProvider;
 use crate::types::TokenIdType;
 
 pub mod audios;
+pub mod bare_media_urls;
 pub mod batches;
 pub mod chat_completions;
 pub mod classify;

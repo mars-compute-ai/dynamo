@@ -72,6 +72,7 @@ use crate::protocols::common::input_trigger::{
     classify_chat_request, classify_completion_request, classify_response_request,
 };
 use crate::protocols::common::metadata_upload::UniqueJsonValue;
+use crate::protocols::openai::bare_media_urls::BareMediaUrls;
 use crate::protocols::openai::chat_completions::{
     aggregator::ChatCompletionAggregator,
     allowed_tools::{AllowedToolsRequest, ToolAllowlist},
@@ -2762,7 +2763,12 @@ async fn handler_chat_completions(
             return Err(error);
         }
     };
-    let (mut request, allowed_tools) = match parse_chat_completion_request(&body) {
+    let parsed = parse_chat_completion_request(&body).or_else(|error| {
+        BareMediaUrls::normalize(&body).map_or(Err(error), |normalized| {
+            parse_chat_completion_request(&normalized)
+        })
+    });
+    let (mut request, allowed_tools) = match parsed {
         Ok(request) => request,
         Err(error) => {
             lifecycle_request.record_session(&request_id, None);
