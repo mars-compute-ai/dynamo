@@ -36,6 +36,7 @@ pub mod format_generate;
 pub mod frontend_extension;
 mod gateway_auth;
 mod provider_headers;
+mod request_admission;
 
 pub mod health;
 pub mod metrics;

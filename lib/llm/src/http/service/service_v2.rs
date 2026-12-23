@@ -31,6 +31,7 @@ use super::metrics::{
     register_model_ready_metric,
 };
 use super::provider_headers::ProviderHeaders;
+use super::request_admission::RequestAdmission;
 use super::worker_metrics::register_worker_metrics;
 use crate::discovery::ModelManager;
 use crate::endpoint_type::EndpointType;
@@ -1825,6 +1826,12 @@ impl HttpServiceConfigBuilder {
         for (_, route_docs, route) in endpoint_routes {
             append_route_docs(&mut all_docs, &mut seen_route_docs, route_docs)?;
             inference_router = inference_router.merge(route);
+        }
+        if let Some(admission) = RequestAdmission::from_env(api_surface.clone())? {
+            inference_router = inference_router.layer(axum::middleware::from_fn_with_state(
+                Arc::new(admission),
+                RequestAdmission::middleware,
+            ));
         }
         inference_router = inference_router.layer(
             TraceLayer::new_for_http()
