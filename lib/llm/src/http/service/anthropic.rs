@@ -677,6 +677,8 @@ async fn anthropic_messages(
     MessagesEntrance::check(&orig_request).map_err(|message| {
         AnthropicHandlerError::validation(message).into_marked_response(&mut inflight_guard)
     })?;
+    // Answered after conversion, so a malformed tool_choice gets its own message.
+    let forced_tool_refusal = MessagesEntrance::forced_tool_refusal(&orig_request);
     let effort = MessagesEffort::of(&orig_request).map_err(|message| {
         AnthropicHandlerError::validation(message).into_marked_response(&mut inflight_guard)
     })?;
@@ -695,6 +697,11 @@ async fn anthropic_messages(
     // Extract the API context before consuming the UnifiedRequest — this
     // carries Anthropic-specific fields (thinking config, cache breakpoints,
     // etc.) that the stream converter needs for faithful response reconstruction.
+    if let Some(message) = forced_tool_refusal {
+        return Err(
+            AnthropicHandlerError::validation(message).into_marked_response(&mut inflight_guard)
+        );
+    }
     let anthropic_ctx = unified_request.anthropic_context().cloned();
     let mut chat_request = unified_request.into_inner();
     apply_anthropic_nvext_policy(&mut chat_request, &headers, state.nvext_enabled());
@@ -1531,8 +1538,6 @@ impl MessagesEntrance {
     const MAX_STOP_SEQUENCES: usize = 5;
     /// Longest stop sequence, in UTF-8 bytes.
     const MAX_STOP_SEQUENCE_BYTES: usize = 32;
-    /// Longest tool name, in characters.
-    const MAX_TOOL_NAME_CHARS: usize = 128;
     /// Tool types whose name and input schema are checked.
     const LIST_CLIENT_TOOL_TYPES: [&str; 1] = ["custom"];
 
@@ -1569,6 +1574,12 @@ impl MessagesEntrance {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// The refusal of a request that forces tool use while thinking is on,
+    /// which Kimi-K3.1-Pro cannot honour.
+    pub(crate) fn forced_tool_refusal(request: &AnthropicCreateMessageRequest) -> Option<String> {
         let is_thinking_disabled = request
             .thinking
             .as_ref()
@@ -1584,12 +1595,8 @@ impl MessagesEntrance {
             ),
             None => false,
         };
-        if is_tool_forced && !is_thinking_disabled {
-            return Err(
-                "Thinking may not be enabled when tool_choice forces tool use.".to_string(),
-            );
-        }
-        Ok(())
+        (is_tool_forced && !is_thinking_disabled)
+            .then(|| "Thinking may not be enabled when tool_choice forces tool use.".to_string())
     }
 
     fn check_stop_sequences(list_stops: &[String]) -> Result<(), String> {
@@ -1611,13 +1618,13 @@ impl MessagesEntrance {
         Ok(())
     }
 
-    /// Whether a tool name matches `^[A-Za-z][A-Za-z0-9_-]{0,127}$`.
+    /// Whether a tool name matches `^[A-Za-z][A-Za-z0-9_-]*$`; the
+    /// 128-character limit is checked with the other protocols' tools.
     fn is_tool_name(name: &str) -> bool {
         let mut chars = name.chars();
         chars
             .next()
             .is_some_and(|first| first.is_ascii_alphabetic())
-            && name.chars().count() <= Self::MAX_TOOL_NAME_CHARS
             && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     }
 }
@@ -2033,20 +2040,34 @@ mod tests {
             check(serde_json::json!({"tools": [{"name": "f", "input_schema": {"type": "array"}}]})),
             Err("tools.0.input_schema.type: Input should be 'object'.".to_string())
         );
-        assert_eq!(
-            check(serde_json::json!({
+        let refusal = |extra: serde_json::Value| {
+            let mut value = serde_json::json!({
+                "model": "kimi-k3.1-pro",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
                 "tools": [{"name": "f", "input_schema": schema}],
-                "tool_choice": {"type": "any"},
-            })),
-            Err("Thinking may not be enabled when tool_choice forces tool use.".to_string())
+            });
+            if let (Some(map), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+                map.extend(extra.clone());
+            }
+            let request: AnthropicCreateMessageRequest =
+                serde_json::from_value(value).expect("messages request");
+            MessagesEntrance::forced_tool_refusal(&request)
+        };
+        assert_eq!(
+            refusal(serde_json::json!({"tool_choice": {"type": "any"}})),
+            Some("Thinking may not be enabled when tool_choice forces tool use.".to_string())
         );
         assert_eq!(
-            check(serde_json::json!({
-                "tools": [{"name": "f", "input_schema": schema}],
+            refusal(serde_json::json!({"tool_choice": {"type": "auto"}})),
+            None
+        );
+        assert_eq!(
+            refusal(serde_json::json!({
                 "tool_choice": {"type": "tool", "name": "f"},
                 "thinking": {"type": "disabled"},
             })),
-            Ok(())
+            None
         );
     }
 
