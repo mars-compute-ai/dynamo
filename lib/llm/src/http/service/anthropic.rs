@@ -60,6 +60,7 @@ use crate::protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
     NvCreateChatCompletionStreamResponse, aggregator::ChatCompletionAggregator,
 };
+use crate::protocols::session_key::SessionApi;
 use crate::protocols::unified::UnifiedRequest;
 use crate::request_template::{RequestTemplate, resolve_request_model};
 use crate::types::Annotated;
@@ -486,6 +487,7 @@ async fn handler_anthropic_messages(
             .into_marked_response(&mut inflight_guard));
         }
     }
+    let raw_body = request.body();
     let mut request = request.into_request(&headers).map_err(|error| {
         AnthropicHandlerError::validation(error).into_marked_response(&mut inflight_guard)
     })?;
@@ -535,6 +537,7 @@ async fn handler_anthropic_messages(
         request.insert(SESSION_AFFINITY_CONTEXT_KEY, session_affinity);
     }
     super::openai::attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
+    super::openai::attach_derived_session_affinity(&mut request, SessionApi::Messages, &raw_body);
     let response_headers = ResponseHeaders::default();
     if !streaming || state.streaming_backend_error_check() != BackendErrorCheck::Skip {
         request.insert(RESPONSE_HEADERS_CONTEXT_KEY, response_headers.clone());
