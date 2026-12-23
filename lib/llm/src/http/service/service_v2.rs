@@ -31,6 +31,7 @@ use super::metrics::{
     register_frontend_metrics_start_time_metric, register_lora_allocation_metrics,
     register_model_ready_metric,
 };
+use super::poison_guard::PoisonGuard;
 use super::provider_headers::ProviderHeaders;
 use super::request_admission::RequestAdmission;
 use super::worker_metrics::register_worker_metrics;
@@ -1832,6 +1833,14 @@ impl HttpServiceConfigBuilder {
             inference_router = inference_router.layer(axum::middleware::from_fn_with_state(
                 Arc::new(refusal),
                 BusyRefusal::middleware,
+            ));
+        }
+        if let Some(guard) =
+            PoisonGuard::from_env(api_surface.clone(), super::openai::get_body_limit())
+        {
+            inference_router = inference_router.layer(axum::middleware::from_fn_with_state(
+                Arc::new(guard),
+                PoisonGuard::middleware,
             ));
         }
         if let Some(admission) = RequestAdmission::from_env(api_surface.clone())? {

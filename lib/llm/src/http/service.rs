@@ -36,6 +36,7 @@ mod error_envelope;
 pub mod format_generate;
 pub mod frontend_extension;
 mod gateway_auth;
+mod poison_guard;
 mod provider_headers;
 mod request_admission;
 
