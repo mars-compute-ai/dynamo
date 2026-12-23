@@ -486,3 +486,14 @@ def test_tool_call_ids_take_the_kimi_form(tokenizer, num_history_calls):
     assert len(list_ids) == 1
     match = KIMI_CALL_ID_PATTERN.match(list_ids[0])
     assert match and int(match.group(1)) == num_history_calls
+
+
+def test_usage_states_cached_and_written_tokens(tokenizer):
+    list_chunks, _ = serve(
+        tokenizer,
+        chat(),
+        "plan<|close|>think<|sep|><|open|>response<|sep|>Hi<|close|>response<|sep|>",
+        map_usage={"prompt_tokens": 50},
+    )
+    details = list_chunks[-1]["usage"]["prompt_tokens_details"]
+    assert details == {"cached_tokens": 0, "cache_write_tokens": 0}

@@ -420,6 +420,7 @@ class KimiK3Usage:
     LIST_RESPONSE_STUB = (163587, 12092, 163589)
     LIST_THINK_STUB = (163587, 39964, 163589)
     LIST_STUBS = (LIST_RESPONSE_STUB, LIST_THINK_STUB)
+    LIST_DETAIL_KEYS = ("cached_tokens", "cache_write_tokens")
 
     def __init__(self, list_prompt_ids: list[int]) -> None:
         self.num_unbilled = self.unbilled_tokens(list_prompt_ids)
@@ -445,25 +446,27 @@ class KimiK3Usage:
     def bill(self, usage: dict[str, Any]) -> dict[str, Any]:
         """A Chat usage object with the prompt as the vendor bills it.
 
+        Cached and cache-written prompt tokens are always stated, 0 when none (2.01).
+
         Args:
             usage: the usage the engine's counts give; it is not changed
 
         Returns:
             the billed usage
         """
+        billed = dict(usage)
         prompt_tokens = usage.get("prompt_tokens")
-        if not isinstance(prompt_tokens, int) or not self.num_unbilled:
-            return usage
-        billed_prompt_tokens = max(0, prompt_tokens - self.num_unbilled)
-        billed = dict(
-            usage,
-            prompt_tokens=billed_prompt_tokens,
-            total_tokens=billed_prompt_tokens + (usage.get("completion_tokens") or 0),
-        )
-        details = usage.get("prompt_tokens_details")
-        if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
-            billed["prompt_tokens_details"] = dict(
-                details,
-                cached_tokens=min(details["cached_tokens"], billed_prompt_tokens),
+        if isinstance(prompt_tokens, int) and self.num_unbilled:
+            billed["prompt_tokens"] = max(0, prompt_tokens - self.num_unbilled)
+            billed["total_tokens"] = billed["prompt_tokens"] + (
+                usage.get("completion_tokens") or 0
             )
+        details = usage.get("prompt_tokens_details")
+        details = dict(details) if isinstance(details, dict) else {}
+        for key in self.LIST_DETAIL_KEYS:
+            if not isinstance(details.get(key), int):
+                details[key] = 0
+        if isinstance(billed.get("prompt_tokens"), int):
+            details["cached_tokens"] = min(details["cached_tokens"], billed["prompt_tokens"])
+        billed["prompt_tokens_details"] = details
         return billed

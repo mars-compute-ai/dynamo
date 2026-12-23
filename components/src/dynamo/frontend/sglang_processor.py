@@ -1055,7 +1055,7 @@ class SglangProcessor:
                 len(tokens), stop_conditions.get("max_tokens"), self.token_budget
             )
         is_kimi_k3 = self.is_kimi_k3(request)
-        kimi_k3_usage = KimiK3Usage(tokens if is_kimi_k3 else [])
+        kimi_k3_usage = KimiK3Usage(tokens) if is_kimi_k3 else None
         do_drop_reasoning = is_kimi_k3 and KimiK3Request.is_thinking_off(request)
         token_count = 0
         post_proc_total_ms = 0.0
@@ -1165,7 +1165,9 @@ class SglangProcessor:
                         completion_tokens=cumulative_output_tokens,
                         finished=bool(finish_reason or post.locally_finished),
                     ):
-                        dynamo_out["usage"] = kimi_k3_usage.bill(usage)
+                        dynamo_out["usage"] = (
+                            kimi_k3_usage.bill(usage) if kimi_k3_usage else usage
+                        )
                     response_nvext: dict[str, Any] = {}
                     effective_stop_reason = (
                         stop_reason
@@ -1229,7 +1231,7 @@ class SglangProcessor:
                     completion_tokens=cumulative_output_tokens,
                     finished=True,
                 ):
-                    data["usage"] = kimi_k3_usage.bill(usage)
+                    data["usage"] = kimi_k3_usage.bill(usage) if kimi_k3_usage else usage
                 cached_tokens = _cached_tokens_from_usage(latest_usage)
                 if cached_tokens is not None:
                     data["llm_metrics"]["cached_tokens"] = cached_tokens
