@@ -19,7 +19,7 @@ use axum::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{get, post},
+    routing::{any, get, post},
 };
 use base64::Engine as _;
 use bytes::Bytes;
@@ -144,6 +144,7 @@ use super::error::{
     BackendStatusAction, ClientErrorAction, SanitizedError, find_canonical_error_in_chain,
     http_action_for_error, overload_status_code,
 };
+use super::error_envelope::FrontQuote;
 
 pub(super) fn rl_router(
     drt: Arc<dynamo_runtime::DistributedRuntime>,
@@ -5060,6 +5061,7 @@ async fn handler_responses(
     body: Body,
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
+    ResponsesEntrance::check(&body)?;
     let mut request: NvCreateResponse = parse_json_request("responses", &body)?;
     // `top_p: 0` asks for greedy sampling, which samplers take as the
     // smallest positive nucleus (R15).
@@ -5606,6 +5608,124 @@ async fn responses(
     }
 }
 
+/// Entrance checks Kimi-K3.1-Pro's vendor API makes on a Responses request
+/// as sent, before it is parsed (R15), answered 400 with the field blamed.
+pub(crate) struct ResponsesEntrance;
+
+impl ResponsesEntrance {
+    /// Tool types whose name is checked.
+    const LIST_NAMED_TOOL_TYPES: [&str; 2] = ["function", "custom"];
+    /// Input item types that call a tool by name.
+    const LIST_CALL_ITEM_TYPES: [&str; 2] = ["function_call", "custom_tool_call"];
+    /// The input item type whose arguments must be a string.
+    const ITEM_TYPE_FUNCTION_CALL: &str = "function_call";
+    /// Longest tool name.
+    const LENGTH_TOOL_NAME_MAX: usize = 128;
+    /// Texts a body names when a check may apply; others are not parsed.
+    const LIST_TRIGGERS: [&str; 2] = ["\"tools\"", "_call\""];
+    /// The field a stored-response path is blamed on.
+    const PARAM_RESPONSE_ID: &str = "response_id";
+
+    /// Check a Responses request body.
+    ///
+    /// # Errors
+    ///
+    /// A 400 naming the first failed check. A body that does not parse
+    /// passes, for the typed parse to refuse with its own message.
+    pub(crate) fn check(body: &[u8]) -> Result<(), ErrorResponse> {
+        let is_named = Self::LIST_TRIGGERS.iter().any(|trigger| {
+            body.windows(trigger.len())
+                .any(|window| window == trigger.as_bytes())
+        });
+        if !is_named {
+            return Ok(());
+        }
+        let Ok(serde_json::Value::Object(request)) = serde_json::from_slice(body) else {
+            return Ok(());
+        };
+        let list_empty = Vec::new();
+        let as_list = |key: &str| {
+            request
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .unwrap_or(&list_empty)
+        };
+        for (index, tool) in as_list("tools").iter().enumerate() {
+            let is_named_tool = tool
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|tool_type| Self::LIST_NAMED_TOOL_TYPES.contains(&tool_type));
+            if let Some(name) = tool.get("name").filter(|_| is_named_tool)
+                && !name.as_str().is_some_and(Self::is_tool_name)
+            {
+                return Err(ErrorMessage::bad_request_for(
+                    format!(
+                        "'tools[{index}].name' must start with a letter and contain only \
+                         letters, digits, '_' or '-' (at most 128 characters), got {}.",
+                        FrontQuote::repr(name)
+                    ),
+                    &format!("tools[{index}].name"),
+                ));
+            }
+        }
+        for (index, item) in as_list("input").iter().enumerate() {
+            let Some(item_type) = item
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .filter(|item_type| Self::LIST_CALL_ITEM_TYPES.contains(item_type))
+            else {
+                continue;
+            };
+            let name = item.get("name");
+            if name
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                let ending = name.map_or_else(
+                    || ".".to_string(),
+                    |name| format!(", got {}.", FrontQuote::repr(name)),
+                );
+                return Err(ErrorMessage::bad_request_for(
+                    format!(
+                        "'input[{index}].name' is required for a {item_type} item and must be \
+                         a non-empty string{ending}"
+                    ),
+                    &format!("input[{index}].name"),
+                ));
+            }
+            if item_type == Self::ITEM_TYPE_FUNCTION_CALL
+                && let Some(arguments) = item
+                    .get("arguments")
+                    .filter(|arguments| !arguments.is_null() && !arguments.is_string())
+            {
+                return Err(ErrorMessage::bad_request_for(
+                    format!(
+                        "'input[{index}].arguments' must be a JSON-encoded string, got {}.",
+                        FrontQuote::type_name(arguments)
+                    ),
+                    &format!("input[{index}].arguments"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Any request for a stored response: this service stores none.
+    async fn handler_stored_response() -> ErrorResponse {
+        ErrorMessage::bad_request_for(STATELESS_RESPONSES_MESSAGE, Self::PARAM_RESPONSE_ID)
+    }
+
+    /// Whether a tool name matches `^[A-Za-z][A-Za-z0-9_-]{0,127}$`.
+    fn is_tool_name(name: &str) -> bool {
+        let mut chars = name.chars();
+        name.len() <= Self::LENGTH_TOOL_NAME_MAX
+            && chars
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+}
+
 /// Checks for unsupported fields in the request.
 /// Returns Some(response) if unsupported fields are present.
 pub fn validate_response_unsupported_fields(
@@ -5633,13 +5753,16 @@ pub fn validate_response_unsupported_fields(
             VALIDATION_PREFIX.to_string() + "`background: true` is not supported.",
         ));
     }
-    if inner.previous_response_id.is_some() || inner.conversation.is_some() {
-        return Some(ErrorMessage::from_http_error(
-            ErrorClass::InvalidRequest,
-            HttpError {
-                code: StatusCode::BAD_REQUEST.as_u16(),
-                message: STATELESS_RESPONSES_MESSAGE.to_string(),
-            },
+    if let Some(param) = [
+        ("previous_response_id", inner.previous_response_id.is_some()),
+        ("conversation", inner.conversation.is_some()),
+    ]
+    .into_iter()
+    .find_map(|(param, is_set)| is_set.then_some(param))
+    {
+        return Some(ErrorMessage::bad_request_for(
+            STATELESS_RESPONSES_MESSAGE,
+            param,
         ));
     }
     if inner.prompt.is_some() {
@@ -6194,9 +6317,14 @@ pub fn responses_router(
     let doc = RouteDoc::new(axum::http::Method::POST, &path);
     let doc = doc.with_openapi_kind(super::OpenApiRouteKind::Responses);
     let input_tokens_doc = RouteDoc::new(axum::http::Method::POST, &input_tokens_path);
+    let stored_path = format!("{}/{{*response_path}}", path.trim_end_matches('/'));
     let router = Router::new()
         .route(&path, post(handler_responses))
         .route(&input_tokens_path, post(handler_responses_input_tokens))
+        .route(
+            &stored_path,
+            any(ResponsesEntrance::handler_stored_response),
+        )
         .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state((state, template));

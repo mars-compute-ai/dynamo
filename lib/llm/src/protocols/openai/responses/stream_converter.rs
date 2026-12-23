@@ -1084,15 +1084,19 @@ impl ResponseStreamConverter {
                 }
             };
             if let OutputItem::CustomToolCall(call) = &item {
-                let delta = ResponseStreamEvent::ResponseCustomToolCallInputDelta(
-                    ResponseCustomToolCallInputDeltaEvent {
-                        sequence_number: self.next_seq(),
-                        item_id: item_id.clone(),
-                        output_index,
-                        delta: call.input.clone(),
-                    },
-                );
-                events.push(self.make_sse_event(&delta));
+                // The deltas spell the input as a JSON object (MC-33); the
+                // done event and the item keep the raw text.
+                for delta in CustomToolInputDeltas::of(&call.input) {
+                    let delta = ResponseStreamEvent::ResponseCustomToolCallInputDelta(
+                        ResponseCustomToolCallInputDeltaEvent {
+                            sequence_number: self.next_seq(),
+                            item_id: item_id.clone(),
+                            output_index,
+                            delta,
+                        },
+                    );
+                    events.push(self.make_sse_event(&delta));
+                }
                 let done = ResponseStreamEvent::ResponseCustomToolCallInputDone(
                     ResponseCustomToolCallInputDoneEvent {
                         sequence_number: self.next_seq(),
@@ -1560,6 +1564,30 @@ impl ResponseStreamConverter {
             response,
             spec,
         ))
+    }
+}
+
+/// The streamed deltas of a custom tool's input, which Kimi-K3.1-Pro's
+/// vendor API spells as a JSON object `{"arg1": "<input>"}` (MC-33): the
+/// opening with the escaped text, then the close.
+struct CustomToolInputDeltas;
+
+impl CustomToolInputDeltas {
+    /// The opening of the object, before the escaped input.
+    const OPENING: &str = "{\"arg1\":\"";
+    /// The close of the object.
+    const CLOSING: &str = "\"}";
+
+    fn of(input: &str) -> [String; 2] {
+        let quoted = serde_json::Value::from(input).to_string();
+        let escaped = quoted
+            .strip_prefix('"')
+            .and_then(|quoted| quoted.strip_suffix('"'))
+            .unwrap_or_default();
+        [
+            format!("{}{escaped}", Self::OPENING),
+            Self::CLOSING.to_string(),
+        ]
     }
 }
 

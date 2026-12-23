@@ -1860,6 +1860,14 @@ async fn tool_name_limit_is_shared_across_protocols() {
             if anthropic {
                 assert_anthropic_error(response, ExpectedError::Validation, "128 character limit")
                     .await;
+            } else if path == "/v1/responses" {
+                // Responses refuses with the vendor's name rule (R15).
+                assert_openai_error(
+                    response,
+                    ExpectedError::Validation,
+                    "(at most 128 characters)",
+                )
+                .await;
             } else {
                 assert_openai_error(response, ExpectedError::Validation, "128 character limit")
                     .await;

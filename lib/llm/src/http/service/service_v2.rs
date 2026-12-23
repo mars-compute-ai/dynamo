@@ -3722,9 +3722,10 @@ mod tests {
         handle.abort();
     }
 
-    /// Verifies that an unknown response ID returns a JSON `404 Not Found` response.
+    /// A stored-response path is refused 400 with the stateless text and
+    /// `param: response_id`: this service stores no responses (R15).
     #[tokio::test]
-    async fn test_unknown_response_id_returns_json_404() {
+    async fn test_stored_response_path_returns_stateless_400() {
         let (port, handle) = spawn_default_service().await;
 
         let resp = reqwest::Client::new()
@@ -3733,12 +3734,16 @@ mod tests {
             .await
             .expect("request failed");
 
-        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
         let body: serde_json::Value = resp.json().await.expect("body must be JSON");
-        assert_eq!(body["code"], 404);
-        assert_eq!(
-            body["message"],
-            "Route not found: GET /v1/responses/resp_missing"
+        assert_eq!(body["code"], 400);
+        assert_eq!(body["param"], "response_id");
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("Stateful Responses are not offered")),
+            "unexpected message: {}",
+            body["message"]
         );
 
         handle.abort();

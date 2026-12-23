@@ -787,6 +787,14 @@ async fn custom_call_length_stop_never_exposes_a_truncated_input_wrapper() {
                     .find(|e| e["type"] == "response.custom_tool_call_input.done")
                     .unwrap();
                 assert_eq!(done["input"], expected);
+                // The deltas spell the input as `{"arg1": <input>}` (MC-33).
+                let streamed: String = observed
+                    .iter()
+                    .filter(|e| e["type"] == "response.custom_tool_call_input.delta")
+                    .filter_map(|e| e["delta"].as_str())
+                    .collect();
+                let streamed: serde_json::Value = serde_json::from_str(&streamed).unwrap();
+                assert_eq!(streamed, serde_json::json!({"arg1": expected}));
             } else {
                 assert_eq!(
                     output.as_array().unwrap().len(),
