@@ -2,6 +2,8 @@ import re
 from typing import Any
 from dynamo.llm.exceptions import InvalidArgument
 
+from .sglang_kimi_k3_schema import ToolSchema
+
 
 class KimiK3Request:
     """Kimi-K3.1-Pro's vendor API applied to a chat request before its prompt is rendered.
@@ -63,6 +65,7 @@ class KimiK3Request:
         """
         self.alias_effort(request)
         self.check_tools(request)
+        self.canonicalize_schemas(request)
         if protocol == self.PROTOCOL_CHAT:
             self.check_chat_sampling(request)
         self.fill_sampling_defaults(request)
@@ -145,6 +148,37 @@ class KimiK3Request:
                 f"Duplicate tool name(s): {', '.join(list_duplicates)}. Tool names must be unique "
                 "across 'tools' and every system message's tools."
             )
+
+    @classmethod
+    def canonicalize_schemas(cls, request: dict[str, Any]) -> None:
+        """Canonicalise tool and response_format schemas as the vendor does (MC-17/18/19/23).
+
+        Tool parameters in `tools` and in system messages are canonicalised, refused when no
+        finite value satisfies them, and relieved of length bounds the output cap cannot reach;
+        response_format's JSON schema is canonicalised.
+
+        Args:
+            request: the chat request, changed in place
+
+        Raises:
+            InvalidArgument: a tool's parameters admit no finite value
+        """
+        list_tool_sets = [("tools", request.get("tools"))] + [
+            (f"messages[{message_index}].tools", message.get("tools"))
+            for message_index, message in enumerate(request.get("messages") or [])
+            if isinstance(message, dict)
+        ]
+        cap = next(
+            (request[key] for key in cls.LIST_CAP_KEYS if request.get(key) is not None),
+            None,
+        )
+        for where, list_tools in list_tool_sets:
+            ToolSchema.canonicalize_tools(list_tools, where)
+            for tool in list_tools if isinstance(list_tools, list) else []:
+                function = tool.get("function") if isinstance(tool, dict) else None
+                if isinstance(function, dict) and isinstance(function.get("parameters"), dict):
+                    ToolSchema.drop_unreachable_bounds(function["parameters"], cap)
+        ToolSchema.canonicalize_response_format(request.get("response_format"))
 
     @classmethod
     def _tool_names(cls, list_tools: Any, where: str) -> list[str]:  # noqa: ANN401
