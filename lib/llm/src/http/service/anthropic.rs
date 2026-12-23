@@ -902,12 +902,17 @@ async fn anthropic_messages(
 
         stream_handle.arm();
 
+        // Usage as Anthropic streams it (R14): message_start states the
+        // engine's prompt count from the first chunk, token deltas carry none.
         let mut converter = match anthropic_ctx {
             Some(ctx) => {
                 AnthropicStreamConverter::with_context(model_for_resp, estimated_input_tokens, ctx)
             }
             None => AnthropicStreamConverter::new(model_for_resp, estimated_input_tokens),
-        };
+        }
+        .with_deferred_start()
+        .without_delta_usage()
+        .with_cache_meter(cache_meter);
 
         let mut http_queue_guard = Some(http_queue_guard);
         let mut engine_stream = engine_stream;
@@ -920,11 +925,6 @@ async fn anthropic_messages(
         let producer_error_signal = error_signal.clone();
         let full_stream = async_stream::stream! {
             let mut events = Vec::with_capacity(4);
-            converter.append_start_events(&mut events);
-            for event in events.drain(..) {
-                yield event.map_err(axum::Error::new);
-            }
-
             let mut saw_error = false;
             let mut stream_error_body = None;
             let mut cancelled = false;
