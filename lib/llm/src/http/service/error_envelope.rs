@@ -311,6 +311,37 @@ impl ErrorEnvelope {
     }
 }
 
+/// Request values quoted in error texts as the replaced Python front quoted
+/// them, so clients matching those texts keep working.
+pub(crate) struct FrontQuote;
+
+impl FrontQuote {
+    /// A JSON value as Python's `repr` writes it: strings in single quotes,
+    /// `None`, `True` and `False`.
+    pub(crate) fn repr(value: &Value) -> String {
+        match value {
+            Value::Null => "None".to_string(),
+            Value::Bool(true) => "True".to_string(),
+            Value::Bool(false) => "False".to_string(),
+            Value::String(text) => format!("'{text}'"),
+            other => other.to_string(),
+        }
+    }
+
+    /// The Python type name of a parsed JSON value.
+    pub(crate) fn type_name(value: &Value) -> &'static str {
+        match value {
+            Value::Null => "NoneType",
+            Value::Bool(_) => "bool",
+            Value::Number(number) if number.is_f64() => "float",
+            Value::Number(_) => "int",
+            Value::String(_) => "str",
+            Value::Array(_) => "list",
+            Value::Object(_) => "dict",
+        }
+    }
+}
+
 /// The fields of an OpenAI error object.
 struct OpenAiError<'a> {
     message: &'a str,

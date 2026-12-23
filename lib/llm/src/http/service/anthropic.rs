@@ -493,9 +493,14 @@ async fn handler_anthropic_messages(
         }
     }
     let raw_body = request.body();
+    let body_entrance = MessagesBodyEntrance::check(&raw_body).map_err(|message| {
+        AnthropicHandlerError::validation(message).into_marked_response(&mut inflight_guard)
+    })?;
+    let cache_meter = body_entrance.cache_meter();
     let mut request = request.into_request(&headers).map_err(|error| {
         AnthropicHandlerError::validation(error).into_marked_response(&mut inflight_guard)
     })?;
+    body_entrance.apply(&mut request);
 
     validate_anthropic_messages(&request.messages).map_err(|error| {
         AnthropicHandlerError::from_request_validation(error)
@@ -1551,6 +1556,129 @@ fn gate_anthropic_nvext(
     Ok(())
 }
 
+/// Entrance checks on a Messages request body as sent, before it is parsed,
+/// on what the typed request cannot carry (R13): message roles other than
+/// `user` and `assistant`, every `cache_control` directive, and the older
+/// top-level `output_format` spelling.
+#[derive(Debug, Default)]
+pub(crate) struct MessagesBodyEntrance {
+    /// Cache-write metering the request asked for (R10).
+    cache_meter: Option<CacheMeter>,
+    /// The older top-level `output_format`, for `output_config.format`.
+    output_format: Option<serde_json::Value>,
+}
+
+impl MessagesBodyEntrance {
+    /// The message roles Kimi-K3.1-Pro's vendor API accepts.
+    const LIST_ROLES: [&str; 2] = ["user", "assistant"];
+    /// The one cache directive type.
+    const CACHE_TYPE_EPHEMERAL: &str = "ephemeral";
+    /// The cache lifetimes a directive may state.
+    const LIST_CACHE_TTLS: [&str; 2] = [CacheTtl::TTL_FIVE_MINUTES, CacheTtl::TTL_ONE_HOUR];
+    /// Key a body names when it states a cache directive.
+    const KEY_CACHE_CONTROL: &str = "cache_control";
+    /// Key of the current structured-output spelling inside `output_config`.
+    const KEY_FORMAT: &str = "format";
+
+    /// Check a Messages request body.
+    ///
+    /// # Errors
+    ///
+    /// The client-facing message of the first failed check. A body that does
+    /// not parse passes, for the typed parse to refuse with its own message.
+    pub(crate) fn check(body: &[u8]) -> Result<Self, String> {
+        #[derive(serde::Deserialize)]
+        struct Probe {
+            #[serde(default)]
+            messages: Vec<RoleProbe>,
+            #[serde(default)]
+            output_format: Option<serde_json::Value>,
+        }
+        #[derive(serde::Deserialize)]
+        struct RoleProbe {
+            #[serde(default)]
+            role: serde_json::Value,
+        }
+        let Ok(probe) = serde_json::from_slice::<Probe>(body) else {
+            return Ok(Self::default());
+        };
+        for (index, message) in probe.messages.iter().enumerate() {
+            if !message
+                .role
+                .as_str()
+                .is_some_and(|role| Self::LIST_ROLES.contains(&role))
+            {
+                return Err(format!(
+                    "messages.{index}.role: Input should be 'user' or 'assistant' (got {}); \
+                     put system instructions in the top-level 'system' field.",
+                    FrontQuote::repr(&message.role)
+                ));
+            }
+        }
+        let cache_meter = if Self::is_named(body, Self::KEY_CACHE_CONTROL)
+            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(body)
+        {
+            Self::check_cache_controls(&value)?;
+            CacheMeter::of_messages_request(&value)
+        } else {
+            None
+        };
+        Ok(Self {
+            cache_meter,
+            output_format: probe.output_format.filter(serde_json::Value::is_object),
+        })
+    }
+
+    /// Cache-write metering the request asked for (R10).
+    pub(crate) fn cache_meter(&self) -> Option<CacheMeter> {
+        self.cache_meter
+    }
+
+    /// Move the older top-level `output_format` to `output_config.format`,
+    /// unless that is already stated.
+    pub(crate) fn apply(self, request: &mut AnthropicCreateMessageRequest) {
+        let Some(output_format) = self.output_format else {
+            return;
+        };
+        let config = request
+            .output_config
+            .get_or_insert_with(|| serde_json::json!({}));
+        if !config.is_object() {
+            *config = serde_json::json!({});
+        }
+        if let serde_json::Value::Object(map) = config
+            && map
+                .get(Self::KEY_FORMAT)
+                .is_none_or(serde_json::Value::is_null)
+        {
+            map.insert(Self::KEY_FORMAT.to_string(), output_format);
+        }
+    }
+
+    fn check_cache_controls(body: &serde_json::Value) -> Result<(), String> {
+        for (location, control) in CacheMeter::cache_control_locations(body) {
+            if control.get("type").and_then(serde_json::Value::as_str)
+                != Some(Self::CACHE_TYPE_EPHEMERAL)
+            {
+                return Err(format!("{location}.type: Input should be 'ephemeral'."));
+            }
+            if control.get("ttl").is_some_and(|ttl| {
+                !ttl.as_str()
+                    .is_some_and(|ttl| Self::LIST_CACHE_TTLS.contains(&ttl))
+            }) {
+                return Err(format!("{location}.ttl: Input should be '5m' or '1h'."));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a body's text contains `key`, before any parse.
+    fn is_named(body: &[u8], key: &str) -> bool {
+        body.windows(key.len())
+            .any(|window| window == key.as_bytes())
+    }
+}
+
 /// Entrance checks Kimi-K3.1-Pro's vendor API makes on a Messages request
 /// before it is converted, answered 400 in the Anthropic shape.
 pub(crate) struct MessagesEntrance;
@@ -2016,6 +2144,88 @@ mod tests {
             .expect("chat request");
         effort.apply(&mut request);
         request.chat_template_args.unwrap_or_default()
+    }
+
+    /// Roles, cache directives and the older `output_format` are checked on
+    /// the body as sent (R13), with the replaced front's texts.
+    #[test]
+    fn messages_body_entrance_checks() {
+        let check = |body: serde_json::Value| {
+            MessagesBodyEntrance::check(body.to_string().as_bytes()).map(|_| ())
+        };
+        let user = serde_json::json!({"role": "user", "content": "hi"});
+        assert_eq!(check(serde_json::json!({"messages": [user]})), Ok(()));
+        for (role, shown) in [
+            (serde_json::json!("system"), "'system'"),
+            (serde_json::json!("tool"), "'tool'"),
+            (serde_json::Value::Null, "None"),
+        ] {
+            assert_eq!(
+                check(serde_json::json!({"messages": [user, {"role": role, "content": "x"}]})),
+                Err(format!(
+                    "messages.1.role: Input should be 'user' or 'assistant' (got {shown}); put \
+                     system instructions in the top-level 'system' field."
+                ))
+            );
+        }
+        let with_control = |control: serde_json::Value| {
+            serde_json::json!({"messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi", "cache_control": control}
+            ]}]})
+        };
+        assert_eq!(
+            check(with_control(
+                serde_json::json!({"type": "ephemeral", "ttl": "1h"})
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            check(with_control(serde_json::json!({"type": "persistent"}))),
+            Err("messages.0.content.0.cache_control.type: Input should be 'ephemeral'.".into())
+        );
+        assert_eq!(
+            check(with_control(
+                serde_json::json!({"type": "ephemeral", "ttl": "2h"})
+            )),
+            Err("messages.0.content.0.cache_control.ttl: Input should be '5m' or '1h'.".into())
+        );
+        assert_eq!(
+            check(serde_json::json!({"tools": [{"name": "t", "cache_control": null}]})),
+            Err("tools.0.cache_control.type: Input should be 'ephemeral'.".into())
+        );
+
+        let format = serde_json::json!({"type": "json_schema", "schema": {"type": "object"}});
+        for (output_config, expected) in [
+            (None, Some(format.clone())),
+            (
+                Some(serde_json::json!({"effort": "low"})),
+                Some(format.clone()),
+            ),
+            (
+                Some(serde_json::json!({"format": {"type": "json_schema", "schema": {}}})),
+                Some(serde_json::json!({"type": "json_schema", "schema": {}})),
+            ),
+        ] {
+            let mut body = serde_json::json!({
+                "model": "kimi-k3.1-pro",
+                "max_tokens": 16,
+                "messages": [user],
+                "output_format": format,
+            });
+            if let Some(output_config) = output_config {
+                body["output_config"] = output_config;
+            }
+            let entrance = MessagesBodyEntrance::check(body.to_string().as_bytes()).unwrap();
+            let mut request: AnthropicCreateMessageRequest = serde_json::from_value(body).unwrap();
+            entrance.apply(&mut request);
+            assert_eq!(
+                request
+                    .output_config
+                    .as_ref()
+                    .and_then(|config| config.get("format")),
+                expected.as_ref()
+            );
+        }
     }
 
     #[test]
