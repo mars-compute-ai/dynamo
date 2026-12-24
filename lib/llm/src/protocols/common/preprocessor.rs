@@ -151,6 +151,7 @@ struct MigrationStateInner {
     last_error: Option<DynamoError>,
     request_lifecycle: Option<Box<RequestLifecycle>>,
     prefill_release: Option<RequestAttemptRelease>,
+    decode_release: Option<RequestAttemptRelease>,
 }
 
 impl MigrationState {
@@ -258,6 +259,27 @@ impl MigrationState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .prefill_release
+            .take()
+    }
+
+    /// Park the latest attempt's decode (or aggregated) booking. A failed
+    /// remote prefill ends the attempt above the decode router's stream, which
+    /// still holds that booking, so a committed retry, which re-books the same
+    /// request ID on the decode router, must release it first.
+    pub(crate) fn store_decode_release(&self, release: RequestAttemptRelease) {
+        self.inner
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .decode_release = Some(release);
+    }
+
+    pub(crate) fn take_decode_release(&self) -> Option<RequestAttemptRelease> {
+        self.inner
+            .get()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .decode_release
             .take()
     }
 }

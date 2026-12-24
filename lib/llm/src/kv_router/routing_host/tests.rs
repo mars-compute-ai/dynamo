@@ -4774,6 +4774,134 @@ async fn worker_overload_stream_migration_releases_and_reselects() {
     harness.runtime.shutdown();
 }
 
+/// The first decode attempt waits for KV that never arrives; later attempts complete.
+#[derive(Default)]
+struct HeldThenCompletedDispatch {
+    worker_ids: Mutex<Vec<u64>>,
+}
+
+#[async_trait]
+impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
+    for HeldThenCompletedDispatch
+{
+    async fn generate(
+        &self,
+        request: SingleIn<AddressedRequest<PreprocessedRequest>>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        let (addressed, context) = request.transfer(());
+        let (_, _, instance) = addressed.into_parts();
+        let attempt = {
+            let mut worker_ids = self.worker_ids.lock().unwrap();
+            worker_ids.push(instance.expect("selected worker instance").id());
+            worker_ids.len()
+        };
+        if attempt == 1 {
+            return Ok(ResponseStream::new(
+                Box::pin(stream::pending()),
+                context.context(),
+            ));
+        }
+        let output = Annotated::from_data(LLMEngineOutput {
+            token_ids: vec![2],
+            finish_reason: Some(FinishReason::Stop),
+            ..Default::default()
+        });
+        Ok(ResponseStream::new(
+            Box::pin(stream::once(async move { output })),
+            context.context(),
+        ))
+    }
+
+    async fn generate_bidirectional(
+        &self,
+        _instance: Instance,
+        _address: String,
+        _input: ManyIn<PreprocessedRequest>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        unreachable!("the KV router dispatches unary requests")
+    }
+}
+
+/// Stands in for the prefill router's handoff: the first attempt's remote
+/// prefill fails before decode emits a token, so the error is raised above the
+/// decode router's stream, which (and its booking) is still alive.
+struct PrefillFailsAboveDecode {
+    decode: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+    attempts: AtomicUsize,
+}
+
+#[async_trait]
+impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
+    for PrefillFailsAboveDecode
+{
+    async fn generate(
+        &self,
+        request: SingleIn<PreprocessedRequest>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        let decode = self.decode.generate(request).await?;
+        if self.attempts.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(decode);
+        }
+        let context = decode.context();
+        let error = DynamoError::builder()
+            .error_type(ErrorType::Disconnected)
+            .message("prefill worker disconnected before its first token")
+            .build();
+        let output = Annotated {
+            data: None,
+            id: None,
+            event: Some("error".to_string()),
+            comment: None,
+            error: Some(error),
+        };
+        let stream = async_stream::stream! {
+            let _decode = decode;
+            yield output;
+        };
+        Ok(ResponseStream::new(Box::pin(stream), context))
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn prefill_failure_migration_rebooks_the_held_decode_request() {
+    let dispatch = Arc::new(HeldThenCompletedDispatch::default());
+    let harness =
+        two_worker_migration_harness("prefill-failure-migration", dispatch.clone(), None).await;
+    let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+        Arc::new(PrefillFailsAboveDecode {
+            decode: harness.engine.clone(),
+            attempts: AtomicUsize::new(0),
+        });
+    let migration = Migration::new(1, None, "test".to_string(), Arc::new(Metrics::new()));
+
+    let response = migration
+        .generate(Context::new(request()), engine)
+        .await
+        .unwrap();
+    let responses: Vec<_> = tokio::time::timeout(Duration::from_secs(5), response.collect())
+        .await
+        .expect("migration must not hang");
+    assert_eq!(responses.len(), 1);
+    assert!(
+        responses[0].error.is_none(),
+        "the retry must re-book the decode request: {:?}",
+        responses[0].error
+    );
+    assert_eq!(responses[0].data.as_ref().unwrap().token_ids, vec![2]);
+    assert_eq!(dispatch.worker_ids.lock().unwrap().len(), 2);
+    let loads = harness
+        .chooser
+        .get_potential_loads(&[], None, None, None, None)
+        .await
+        .unwrap();
+    assert!(
+        loads.iter().all(|load| load.active_requests == 0),
+        "both decode bookings must be released: {loads:?}"
+    );
+    harness.runtime.shutdown();
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn stream_migration_retry_continues_one_classifier_lifecycle() {

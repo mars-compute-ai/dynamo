@@ -800,6 +800,11 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         }
 
         let plan = self.plan_kv_route(&request, phase, None, budget).await?;
+        if let Some(state) = request.migration_state.as_ref()
+            && let Some(release) = plan.attempt_release()
+        {
+            state.store_decode_release(release);
+        }
         self.dispatch_kv_plan(request, plan).await
     }
 }

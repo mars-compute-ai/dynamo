@@ -19,7 +19,7 @@ use crate::{
         common::{
             extensions::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
             llm_backend::{BackendOutput, DecoderCheckpoint, LLMEngineOutput, PreprocessedRequest},
-            preprocessor::{MigrationState, MultimodalData},
+            preprocessor::MultimodalData,
             timing::RequestPhase,
         },
     },
@@ -787,13 +787,13 @@ where
             }
             let replayed_tokens = self.replayed_prompt_tokens();
             // This dispatch is a committed retry; it re-books the request ID.
-            if let Some(release) = self
-                .request
-                .migration_state
-                .as_ref()
-                .and_then(MigrationState::take_prefill_release)
-            {
-                release.release().await;
+            if let Some(state) = self.request.migration_state.as_ref() {
+                for release in [state.take_prefill_release(), state.take_decode_release()]
+                    .into_iter()
+                    .flatten()
+                {
+                    release.release().await;
+                }
             }
             let response_stream = self.next_generate.generate(request).await;
             match response_stream {
